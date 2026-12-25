@@ -1,0 +1,335 @@
+package com.everythingmedia.app.player
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.exoplayer.ExoPlayer
+import com.everythingmedia.app.data.local.db.WatchProgressDao
+import com.everythingmedia.app.data.preferences.OrientationMode
+import com.everythingmedia.app.data.preferences.SettingsRepository
+import com.everythingmedia.app.domain.model.Episode
+import com.everythingmedia.app.domain.model.StreamLink
+import com.everythingmedia.app.source.SourceManager
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+
+/** An ExoPlayer retained on the ViewModel so configuration changes never restart playback. */
+data class RetainedPlayer(
+    val player: ExoPlayer,
+    val reused: Boolean,
+)
+
+@HiltViewModel
+class PlayerViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val client: OkHttpClient,
+    private val subtitles: OpenSubtitlesClient,
+    private val progressWriter: WatchProgressWriter,
+    private val watchProgressDao: WatchProgressDao,
+    private val settingsRepository: SettingsRepository,
+    private val sourceManager: SourceManager,
+) : ViewModel() {
+
+    /** Persistent video orientation lock shared by every video and surviving restarts. */
+    val videoOrientation: StateFlow<OrientationMode> = settingsRepository.videoOrientation
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), OrientationMode.AUTO)
+
+    // ---------------------------------------------------------------------------------------
+    // Player ownership (survives activity recreation through the retained ViewModel)
+    // ---------------------------------------------------------------------------------------
+    private var retainedPlayerKey: String? = null
+    private var retainedPlayer: ExoPlayer? = null
+
+    /**
+     * Returns the existing player when [key] still matches the retained one (e.g. after an
+     * activity recreation), otherwise creates a new player via [factory] and releases the
+     * previous one. Callers must save any needed progress before switching payloads.
+     */
+    fun retainOrCreatePlayer(key: String, factory: () -> ExoPlayer): RetainedPlayer {
+        val existing = retainedPlayer
+        if (existing != null && retainedPlayerKey == key) {
+            return RetainedPlayer(existing, reused = true)
+        }
+        if (existing != null) {
+            retainedPlayer = null
+            retainedPlayerKey = null
+            runCatching { existing.release() }
+        }
+        val created = factory()
+        retainedPlayer = created
+        retainedPlayerKey = key
+        return RetainedPlayer(created, reused = false)
+    }
+
+    /** True while [player] is still the ViewModel-owned player (false once replaced/released). */
+    fun isCurrentPlayer(player: ExoPlayer): Boolean = retainedPlayer === player
+
+    private fun releaseRetainedPlayer() {
+        val player = retainedPlayer
+        retainedPlayer = null
+        retainedPlayerKey = null
+        if (player != null) runCatching { player.release() }
+    }
+
+    override fun onCleared() {
+        releaseRetainedPlayer()
+        super.onCleared()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Episodes + in-player quality options (cached and de-duplicated)
+    // ---------------------------------------------------------------------------------------
+    private val episodesCache = ConcurrentHashMap<String, List<Episode>>()
+    private val qualityCache = mutableMapOf<String, List<StreamQualityOption>>()
+    private val qualityInFlight = mutableMapOf<String, kotlinx.coroutines.Deferred<Result<List<StreamQualityOption>>>>()
+    private val qualityMutex = Mutex()
+
+    fun setVideoOrientation(mode: OrientationMode) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setVideoOrientation(mode)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    suspend fun searchSubtitles(
+        imdbId: String?,
+        season: Int?,
+        episode: Int?,
+        language: String?,
+    ): List<SubtitleResult> = subtitles.search(imdbId, season, episode, language)
+
+    suspend fun resolveSubtitle(fileId: String): String? = subtitles.downloadLink(fileId)
+
+    /**
+     * Loads the episode list for the current title from the provider that produced the stream
+     * (preferred) or any enabled provider exposing episode metadata. Results are cached for
+     * the player session; failures are not cached so the drawer can retry.
+     */
+    suspend fun loadEpisodes(
+        mediaId: String?,
+        mediaType: String?,
+        providerId: String?,
+    ): Result<List<Episode>> {
+        if (mediaId.isNullOrBlank()) return Result.failure(IllegalStateException("Missing media id"))
+        val type = mediaType?.takeIf { it.isNotBlank() } ?: "series"
+        val cacheKey = "$type|$mediaId"
+        episodesCache[cacheKey]?.let { return Result.success(it) }
+        return try {
+            val enabled = sourceManager.getEnabled()
+            if (enabled.isEmpty()) {
+                return Result.failure(IllegalStateException("No sources are enabled"))
+            }
+            val preferred = enabled.firstOrNull { it.id == providerId }
+            val withMeta = try {
+                withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
+                    sourceManager.getProvidersWithResource("meta", type)
+                } ?: emptyList()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val ordered = (listOfNotNull(preferred) + withMeta + enabled)
+                .distinctBy { it.id }
+                .take(MAX_EPISODE_PROVIDERS)
+            // Query candidate meta providers concurrently and return as soon as the first one
+            // yields episodes (or all fail), bounded by one shared deadline so a slow addon can
+            // never stall the drawer for its full timeout budget.
+            val videos = withTimeoutOrNull(META_TOTAL_TIMEOUT_MS) {
+                supervisorScope {
+                    val result = CompletableDeferred<List<Episode>>()
+                    val lock = Any()
+                    var remaining = ordered.size
+                    ordered.forEach { provider ->
+                        launch(Dispatchers.IO) {
+                            val found = try {
+                                withTimeoutOrNull(META_TIMEOUT_MS) {
+                                    sourceManager.getMeta(provider, type, mediaId)?.videos
+                                }?.takeIf { it.isNotEmpty() }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (found != null) {
+                                result.complete(found)
+                            } else {
+                                val last = synchronized(lock) {
+                                    remaining--
+                                    remaining == 0
+                                }
+                                if (last) result.complete(emptyList())
+                            }
+                        }
+                    }
+                    if (ordered.isEmpty()) emptyList() else result.await()
+                }
+            }.orEmpty()
+            if (videos.isEmpty()) {
+                Result.failure(IllegalStateException("No episodes found for this title"))
+            } else {
+                episodesCache[cacheKey] = videos
+                Result.success(videos)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Resolves playable quality options for one episode across enabled stream providers.
+     * Concurrent requests for the same episode share one in-flight fetch, and successful
+     * results are cached for the player session. Never returns cached failures.
+     */
+    suspend fun loadEpisodeQualities(
+        episode: Episode,
+        mediaId: String?,
+        mediaType: String?,
+        providerId: String?,
+    ): Result<List<StreamQualityOption>> {
+        if (mediaId.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("Missing media id"))
+        }
+        val type = mediaType?.takeIf { it.isNotBlank() } ?: "series"
+        val cacheKey = "${providerId.orEmpty()}|$type|$mediaId|${episode.id}"
+        val deferred = qualityMutex.withLock {
+            qualityCache[cacheKey]?.let { return Result.success(it) }
+            qualityInFlight[cacheKey] ?: viewModelScope.async(Dispatchers.IO) {
+                val result = try {
+                    fetchEpisodeQualities(type, mediaId, episode.id, providerId)
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) {
+                        qualityMutex.withLock { qualityInFlight.remove(cacheKey) }
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure<List<StreamQualityOption>>(e)
+                }
+                qualityMutex.withLock {
+                    if (result.isSuccess) {
+                        result.getOrNull()?.takeIf { it.isNotEmpty() }?.let { qualityCache[cacheKey] = it }
+                    }
+                    qualityInFlight.remove(cacheKey)
+                }
+                result
+            }.also { qualityInFlight[cacheKey] = it }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun fetchEpisodeQualities(
+        type: String,
+        mediaId: String,
+        videoId: String,
+        preferredProviderId: String?,
+    ): Result<List<StreamQualityOption>> {
+        val providers = try {
+            val withStreams = withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
+                sourceManager.getProvidersWithResource("stream", type)
+            } ?: emptyList()
+            val candidates = withStreams.ifEmpty { sourceManager.getEnabled() }
+            if (!preferredProviderId.isNullOrBlank()) {
+                candidates.sortedBy { if (it.id == preferredProviderId) 0 else 1 }
+            } else {
+                candidates
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            sourceManager.getEnabled()
+        }
+        if (providers.isEmpty()) {
+            return Result.failure(IllegalStateException("No stream sources are enabled"))
+        }
+        val collected = ConcurrentHashMap<String, StreamLink>()
+        supervisorScope {
+            providers.forEach { provider ->
+                launch(Dispatchers.IO) {
+                    val result = try {
+                        withTimeoutOrNull(STREAM_TIMEOUT_MS) {
+                            sourceManager.getStreams(provider, type, videoId)
+                        } ?: emptyList()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    result.forEach { stream ->
+                        val key = stream.url ?: stream.id.takeIf { it.isNotBlank() } ?: return@forEach
+                        // First provider wins (providers are ordered with the current source first).
+                        collected.putIfAbsent(key, stream)
+                    }
+                }
+            }
+        }
+        val options = StreamQualityOptions.build(collected.values.toList())
+        return if (options.isEmpty()) {
+            Result.failure(IllegalStateException("No playable sources found for this episode"))
+        } else {
+            Result.success(options)
+        }
+    }
+
+    /**
+     * Downloads a sideloaded subtitle and returns a local file URI whose SRT/VTT timestamps are
+     * shifted by [delayMs]. Returns null for unsupported formats (ASS/SSA/embedded) or failures.
+     */
+    suspend fun shiftSubtitleUrl(url: String, delayMs: Long): String? =
+        SubtitleDelayShifter.shift(context, client, url, delayMs)
+
+    /** Returns a saved playback position for this title/episode, or 0 when none applies. */
+    suspend fun resumePositionMs(mediaId: String?, episodeId: String?): Long {
+        if (mediaId.isNullOrBlank()) return 0L
+        return try {
+            watchProgressDao.get(mediaId, episodeId)?.positionMs?.coerceAtLeast(0L) ?: 0L
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun saveProgress(payload: PlayerPayload, positionMs: Long, durationMs: Long) {
+        progressWriter.save(
+            mediaId = payload.mediaId,
+            episodeId = payload.episodeId,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            name = payload.title,
+            poster = payload.poster,
+            mediaType = payload.mediaType.orEmpty(),
+            providerId = payload.providerId.orEmpty(),
+        )
+    }
+
+    companion object {
+        private const val META_TIMEOUT_MS = 8_000L
+        private const val META_TOTAL_TIMEOUT_MS = 10_000L
+        private const val STREAM_TIMEOUT_MS = 6_000L
+        private const val PROVIDER_LOOKUP_TIMEOUT_MS = 4_000L
+        private const val MAX_EPISODE_PROVIDERS = 6
+    }
+}

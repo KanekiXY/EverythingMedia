@@ -1,0 +1,16 @@
+# Signing secrets and local machine config
+keystore.properties
+*.jks
+*.keystore
+local.properties
+
+# Build outputs and IDE files
+.gradle/
+.kotlin/
+build/
+**/build/
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/

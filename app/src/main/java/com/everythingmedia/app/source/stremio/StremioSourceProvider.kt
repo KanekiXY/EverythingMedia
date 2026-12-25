@@ -1,0 +1,520 @@
+package com.everythingmedia.app.source.stremio
+
+import com.everythingmedia.app.BuildConfig
+import com.everythingmedia.app.domain.model.*
+import com.everythingmedia.app.source.SourceProvider
+import io.ktor.client.*
+import io.ktor.client.call.*
+import io.ktor.client.request.*
+import io.ktor.http.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import timber.log.Timber
+import java.io.IOException
+import java.net.URLEncoder
+import javax.inject.Inject
+
+class StremioSourceProvider(
+    override val id: String,
+    override val name: String,
+    private val manifestUrl: String,
+    private val baseUrlStored: String = "",
+    override val priority: Int = 0,
+    override val isEnabled: Boolean = true,
+    override val isAdult: Boolean = false,
+    private val client: HttpClient,
+    private val json: Json,
+) : SourceProvider {
+
+    @Volatile
+    private var manifest: StremioManifest? = null
+    private val manifestMutex = Mutex()
+
+    private suspend fun loadManifest(): StremioManifest {
+        manifest?.let { return it }
+        return manifestMutex.withLock {
+            manifest?.let { return@withLock it }
+            val url = manifestUrl.ifBlank { throw IOException("Missing manifest URL") }
+            val resp = client.get(url) {
+                header("User-Agent", USER_AGENT)
+            }
+            if (!resp.status.isSuccess()) {
+                throw IOException("Manifest HTTP ${resp.status.value}")
+            }
+            val body = stripBom(resp.body<String>())
+            val parsed = json.decodeFromString<StremioManifest>(body)
+            manifest = parsed
+            parsed
+        }
+    }
+
+    private fun baseUrl(): String {
+        if (baseUrlStored.isNotBlank()) return baseUrlStored.trimEnd('/')
+        val stripped = manifestUrl.trimEnd('/').removeSuffix("/manifest.json").removeSuffix("manifest.json").trimEnd('/')
+        return stripped.ifBlank { manifestUrl.substringBefore("/manifest.json").trimEnd('/') }
+    }
+
+    override suspend fun supportsResource(name: String, type: String?): Boolean {
+        return try {
+            val m = loadManifest()
+            m.resources.any { r ->
+                r.name.equals(name, ignoreCase = true) &&
+                    (type == null || r.types.isEmpty() || r.types.any { it.equals(type, ignoreCase = true) })
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    override suspend fun getCatalogs(): List<Catalog> {
+        val m = loadManifest()
+        return m.catalogs.map { c ->
+            val declared = c.extra.map { it.name.lowercase() }.toSet()
+            val legacyExtras = (c.extraSupported + c.extraRequired)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .filterNot { it.lowercase() in declared }
+                .map { extraName ->
+                    StremioCatalogExtra(
+                        name = extraName,
+                        isRequired = c.extraRequired.any { it.equals(extraName, ignoreCase = true) },
+                    )
+                }
+            val extras = c.extra + legacyExtras
+            Catalog(
+                id = c.id,
+                name = c.name?.takeIf { it.isNotBlank() } ?: c.id,
+                type = c.type,
+                extra = extras.distinctBy { it.name.lowercase() }.map {
+                    CatalogExtra(it.name, it.isRequired, it.options ?: emptyList())
+                },
+                addonId = id,
+            )
+        }
+    }
+
+    override suspend fun getCatalogItems(catalog: Catalog, extras: Map<String, String>): List<MediaItem> {
+        val parsed = requestCatalog(catalog, extras)
+        return parsed.metas.mapNotNull { it.toMediaItem(id, name, catalog.type) }
+    }
+
+    private fun buildCatalogUrl(catalog: Catalog, extras: Map<String, String>): String {
+        val base = baseUrl()
+        val extraPath = if (extras.isEmpty()) {
+            ""
+        } else {
+            "/" + extras.toSortedMap().entries.joinToString("&") { (key, value) ->
+                "${encodePathSegment(key)}=${encodePathSegment(value)}"
+            }
+        }
+        return "$base/catalog/${encodePathSegment(catalog.type)}/${encodePathSegment(catalog.id)}$extraPath.json"
+    }
+
+    private fun encodePathSegment(value: String): String =
+        URLEncoder.encode(value, Charsets.UTF_8.name())
+            .replace("+", "%20")
+            // Colons are valid path/query characters and are ubiquitous in Stremio ids ("tt123:1:2").
+            .replace("%3A", ":")
+
+    private suspend fun requestCatalog(catalog: Catalog, extras: Map<String, String>): StremioCatalogResponse {
+        val url = buildCatalogUrl(catalog, extras)
+        val resp = try {
+            client.get(url) {
+                header("User-Agent", USER_AGENT)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (BuildConfig.DEBUG) {
+                Timber.d("Catalog addon=%s catalog=%s HTTP 0 url=%s metas=0", id, catalog.id, url)
+            }
+            throw e
+        }
+        val status = resp.status.value
+        if (!resp.status.isSuccess()) {
+            if (BuildConfig.DEBUG) {
+                Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=0", id, catalog.id, status, url)
+            }
+            throw IOException("Catalog HTTP $status")
+        }
+        val body = try {
+            stripBom(resp.body<String>())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (BuildConfig.DEBUG) {
+                Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=0", id, catalog.id, status, url)
+            }
+            throw e
+        }
+        val parsed = try {
+            json.decodeFromString<StremioCatalogResponse>(body)
+        } catch (e: Exception) {
+            if (BuildConfig.DEBUG) {
+                Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=0 (parse error)", id, catalog.id, status, url)
+            }
+            throw e
+        }
+        if (BuildConfig.DEBUG) {
+            Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=%d", id, catalog.id, status, url, parsed.metas.size)
+        }
+        return parsed
+    }
+
+    override suspend fun getMeta(type: String, id: String): MediaMeta? {
+        val url = "${baseUrl()}/meta/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        return try {
+            val resp = client.get(url) {
+                header("User-Agent", USER_AGENT)
+            }
+            if (!resp.status.isSuccess()) return null
+            val parsed = json.decodeFromString<StremioMetaResponse>(stripBom(resp.body<String>()))
+            parsed.meta?.toMediaMeta()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override suspend fun getStreams(type: String, id: String): List<StreamLink> {
+        val url = "${baseUrl()}/stream/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        return try {
+            val resp = client.get(url) {
+                header("User-Agent", USER_AGENT)
+            }
+            if (!resp.status.isSuccess()) return emptyList()
+            val parsed = json.decodeFromString<StremioStreamResponse>(stripBom(resp.body<String>()))
+            parsed.streams.mapIndexed { index, stream -> stream.toStreamLink(index, id, name) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    override suspend fun getSubtitles(type: String, id: String, videoId: String?): List<Subtitle> {
+        val pathId = videoId ?: id
+        val url = "${baseUrl()}/subtitles/${encodePathSegment(type)}/${encodePathSegment(pathId)}.json"
+        return try {
+            val resp = client.get(url) {
+                header("User-Agent", USER_AGENT)
+            }
+            if (!resp.status.isSuccess()) return emptyList()
+            val parsed = json.decodeFromString<StremioSubtitleResponse>(stripBom(resp.body<String>()))
+            parsed.subtitles.mapNotNull { s ->
+                val subUrl = s.url ?: return@mapNotNull null
+                Subtitle(id = s.id ?: "", lang = s.lang ?: "", url = subUrl, label = s.lang)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    override suspend fun search(query: String, type: String?): List<MediaItem> {
+        // Stremio search is via any catalog that declares a "search" extra.
+        val catalogs = try {
+            getCatalogs()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (BuildConfig.DEBUG) {
+                Timber.d(e, "Search addon=%s manifest/catalogs failed", id)
+            }
+            return emptyList()
+        }
+        val results = mutableListOf<MediaItem>()
+        var matchedSearchCatalog = false
+        for (catalog in catalogs) {
+            if (!catalogMatchesType(catalog.type, type)) continue
+            if (catalog.extra.none { it.name.equals("search", ignoreCase = true) }) continue
+            matchedSearchCatalog = true
+            val extras = mapOf("search" to query)
+            try {
+                results += getCatalogItems(catalog, extras)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (BuildConfig.DEBUG) {
+                    Timber.d(e, "Search addon=%s catalog=%s url=%s failed", id, catalog.id, buildCatalogUrl(catalog, extras))
+                }
+            }
+        }
+        if (BuildConfig.DEBUG && !matchedSearchCatalog) {
+            Timber.d("Search addon=%s no catalog with search extra for type=%s", id, type)
+        }
+        return results
+    }
+
+    private fun catalogMatchesType(catalogType: String, requestedType: String?): Boolean {
+        if (requestedType.isNullOrBlank()) return true
+        val catalog = catalogType.lowercase()
+        val requested = requestedType.lowercase()
+        if (catalog == requested) return true
+        return requested in ADULT_TYPE_ALIASES && catalog in ADULT_TYPE_ALIASES
+    }
+
+    override suspend fun healthCheck(): Boolean {
+        return try {
+            loadManifest()
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun StremioMetaItem.toMediaItem(
+        providerId: String,
+        providerName: String,
+        fallbackType: String? = null,
+    ): MediaItem? {
+        val itemId = id?.takeIf { it.isNotBlank() } ?: return null
+        val itemName = name?.takeIf { it.isNotBlank() } ?: return null
+        val mediaType = stremioTypeToMediaType(type ?: fallbackType)
+        return MediaItem(
+            id = itemId,
+            type = mediaType,
+            name = itemName,
+            poster = poster,
+            background = background,
+            logo = logo,
+            description = description,
+            year = parseYear(year, releaseInfo, released),
+            rating = imdbRating?.toDoubleOrNull(),
+            providerId = providerId,
+            providerName = providerName,
+        )
+    }
+
+    private fun StremioMeta.toMediaMeta(): MediaMeta? {
+        val metaId = id?.takeIf { it.isNotBlank() } ?: return null
+        val metaName = name?.takeIf { it.isNotBlank() } ?: return null
+        val mediaType = stremioTypeToMediaType(type)
+        return MediaMeta(
+            id = metaId,
+            type = mediaType,
+            name = metaName,
+            poster = poster,
+            background = background,
+            description = description,
+            year = parseYear(year, releaseInfo, released),
+            runtime = runtime,
+            genres = genres ?: emptyList(),
+            rating = imdbRating?.toDoubleOrNull(),
+            videos = videos?.mapNotNull { v ->
+                val vid = v.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val vtitle = v.title?.takeIf { it.isNotBlank() } ?: "Episode"
+                val parsedSeasonEpisode = parseSeasonEpisode(vid)
+                Episode(
+                    id = vid,
+                    title = vtitle,
+                    season = v.season ?: parsedSeasonEpisode?.first,
+                    episode = v.episode ?: parsedSeasonEpisode?.second,
+                    overview = v.overview,
+                    thumbnail = v.thumbnail,
+                    released = v.released,
+                    runtime = v.runtime,
+                )
+            } ?: emptyList(),
+            cast = cast ?: emptyList(),
+            director = director ?: emptyList(),
+        )
+    }
+
+    private fun StremioStream.toStreamLink(
+        index: Int,
+        providerId: String,
+        providerName: String,
+    ): StreamLink {
+        val sourceType = if (!infoHash.isNullOrBlank()) SourceType.TORRENT else SourceType.DIRECT
+        val hints = behaviorHints?.proxyHeaders?.request ?: emptyMap()
+        val text = listOfNotNull(name, title, description).joinToString(" ")
+        val streamUrl = url?.takeIf { it.isNotBlank() }
+        return StreamLink(
+            id = "$providerId:$index:${infoHash ?: streamUrl ?: name.orEmpty()}",
+            name = name?.takeIf { it.isNotBlank() } ?: "Stream",
+            title = title,
+            url = streamUrl,
+            infoHash = infoHash,
+            fileIdx = fileIdx,
+            behaviorHints = behaviorHints?.let {
+                BehaviorHints(
+                    notWebReady = it.notWebReady,
+                    bingeGroup = it.bingeGroup,
+                    proxyHeaders = hints.takeIf { map -> map.isNotEmpty() },
+                )
+            },
+            quality = extractQuality(text),
+            codec = extractCodec(text),
+            audio = extractAudio(text),
+            source = extractSource(text),
+            language = extractLanguage(text),
+            sizeBytes = extractSize(text),
+            seeders = extractSeeders(text),
+            providerId = providerId,
+            providerName = providerName,
+            headers = hints,
+            subtitles = subtitles?.mapNotNull { s ->
+                val subUrl = s.url ?: return@mapNotNull null
+                Subtitle(id = s.id ?: "", lang = s.lang ?: "", url = subUrl, label = s.lang)
+            } ?: emptyList(),
+            sourceType = sourceType,
+        )
+    }
+
+    private fun stripBom(text: String): String =
+        if (text.startsWith("\uFEFF")) text.substring(1) else text
+
+    private fun parseYear(vararg candidates: String?): Int? {
+        val regex = Regex("(?:19|20)\\d{2}")
+        candidates.forEach { raw ->
+            val match = raw?.let { regex.find(it) } ?: return@forEach
+            return match.value.toIntOrNull()
+        }
+        return null
+    }
+
+    private fun parseSeasonEpisode(videoId: String): Pair<Int, Int>? {
+        val match = Regex(":(\\d+):(\\d+)$").find(videoId) ?: return null
+        val season = match.groupValues[1].toIntOrNull() ?: return null
+        val episode = match.groupValues[2].toIntOrNull() ?: return null
+        return season to episode
+    }
+
+    private fun containsToken(text: String, tokens: List<String>): Boolean {
+        return tokens.any { token ->
+            Regex("(?i)(?<![a-z0-9])${Regex.escape(token)}(?![a-z0-9])").containsMatchIn(text)
+        }
+    }
+
+    private fun extractQuality(text: String): String? {
+        return when {
+            containsToken(text, listOf("2160p", "4k", "uhd")) -> "4K"
+            containsToken(text, listOf("1080p", "fhd")) -> "1080p"
+            containsToken(text, listOf("720p", "hd")) -> "720p"
+            containsToken(text, listOf("480p")) -> "480p"
+            containsToken(text, listOf("360p", "sd")) -> "360p"
+            else -> null
+        }
+    }
+
+    private fun extractCodec(text: String): String? {
+        return when {
+            containsToken(text, listOf("hevc", "x265", "h265")) -> "HEVC"
+            containsToken(text, listOf("av1")) -> "AV1"
+            containsToken(text, listOf("x264", "h264", "avc")) -> "x264"
+            else -> null
+        }
+    }
+
+    private fun extractAudio(text: String): String? {
+        return when {
+            containsToken(text, listOf("atmos")) -> "Atmos"
+            containsToken(text, listOf("truehd")) -> "TrueHD"
+            containsToken(text, listOf("dts")) -> "DTS"
+            containsToken(text, listOf("dd5.1", "ddp5.1", "ac3", "5.1")) -> "5.1"
+            containsToken(text, listOf("aac")) -> "AAC"
+            else -> null
+        }
+    }
+
+    private fun extractSource(text: String): String? {
+        return when {
+            containsToken(text, listOf("remux")) -> "REMUX"
+            containsToken(text, listOf("bluray", "blu-ray", "bdrip", "brrip")) -> "BluRay"
+            containsToken(text, listOf("web-dl", "webdl")) -> "WEB-DL"
+            containsToken(text, listOf("webrip")) -> "WEBRip"
+            containsToken(text, listOf("hdtv")) -> "HDTV"
+            containsToken(text, listOf("dvdrip")) -> "DVDRip"
+            else -> null
+        }
+    }
+
+    private fun extractLanguage(text: String): String? {
+        val lower = text.lowercase()
+        val mapping = listOf(
+            listOf("vostfr") to "fr-sub",
+            listOf("multi") to "multi",
+            listOf("italian", "ita") to "it",
+            listOf("english", "eng") to "en",
+            listOf("spanish", "spa", "castellano") to "es",
+            listOf("french", "fra") to "fr",
+            listOf("german", "ger", "deu", "deutsch") to "de",
+            listOf("portuguese", "por") to "pt",
+            listOf("russian", "rus") to "ru",
+            listOf("japanese", "jpn") to "ja",
+            listOf("korean", "kor") to "ko",
+            listOf("arabic", "ara") to "ar",
+        )
+        for ((tokens, code) in mapping) {
+            if (tokens.any { token ->
+                    Regex("(?<![a-z])${Regex.escape(token)}(?![a-z])").containsMatchIn(lower)
+                }
+            ) return code
+        }
+        return null
+    }
+
+    private fun extractSize(text: String): Long? {
+        val regex = Regex("(\\d+(?:[.,]\\d+)?)\\s*(TB|TIB|GB|GIB|MB|MIB|KB|KIB)", RegexOption.IGNORE_CASE)
+        val m = regex.find(text) ?: return null
+        val value = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
+        val unit = m.groupValues[2].uppercase()
+        val multiplier = when (unit) {
+            "TB", "TIB" -> 1024.0 * 1024 * 1024 * 1024
+            "GB", "GIB" -> 1024.0 * 1024 * 1024
+            "MB", "MIB" -> 1024.0 * 1024
+            "KB", "KIB" -> 1024.0
+            else -> return null
+        }
+        return (value * multiplier).toLong().takeIf { it > 0 }
+    }
+
+    private fun extractSeeders(text: String): Int? {
+        val patterns = listOf(
+            Regex("[👤👥🌱]\\s*(\\d+)"),
+            Regex("(\\d+)\\s*(?:seeders?|seeds?|seed)\\b", RegexOption.IGNORE_CASE),
+            Regex("\\bS:(\\d+)", RegexOption.IGNORE_CASE),
+        )
+        patterns.forEach { regex ->
+            regex.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    private fun stremioTypeToMediaType(type: String?): MediaType = when (type?.lowercase()) {
+        "movie" -> MediaType.MOVIE
+        "series" -> MediaType.SERIES
+        "anime" -> MediaType.ANIME
+        "adult", "xxx", "nsfw", "porn" -> MediaType.ADULT
+        "tv", "channel" -> MediaType.TV
+        else -> MediaType.OTHER
+    }
+
+    companion object {
+        private const val USER_AGENT = "EverythingMedia/1.0 (Android)"
+        private val ADULT_TYPE_ALIASES = setOf("adult", "xxx", "nsfw", "porn")
+
+        fun fromAddon(addon: com.everythingmedia.app.data.local.db.AddonEntity, client: HttpClient, json: Json): StremioSourceProvider =
+            StremioSourceProvider(
+                id = addon.id,
+                name = addon.name,
+                manifestUrl = addon.manifestUrl,
+                baseUrlStored = addon.baseUrl,
+                priority = addon.priority,
+                isEnabled = addon.isEnabled,
+                isAdult = addon.isAdult,
+                client = client,
+                json = json,
+            )
+    }
+}

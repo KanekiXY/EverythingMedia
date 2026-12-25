@@ -1,0 +1,203 @@
+package com.everythingmedia.app.ui.detail
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.everythingmedia.app.domain.model.SourceType
+import com.everythingmedia.app.domain.model.StreamLink
+import com.everythingmedia.app.domain.model.StreamQualityCategory
+import com.everythingmedia.app.domain.model.StreamQualityParser
+import com.everythingmedia.app.domain.model.StreamSort
+import com.everythingmedia.app.ui.theme.AccentViolet
+import com.everythingmedia.app.ui.theme.Obsidian
+import com.everythingmedia.app.ui.theme.SurfaceDark
+import com.everythingmedia.app.ui.theme.SurfaceElevated
+import com.everythingmedia.app.ui.theme.TextPrimary
+import com.everythingmedia.app.ui.theme.TextSecondary
+import androidx.compose.ui.platform.LocalContext
+import com.everythingmedia.app.ui.theme.BorderSubtle
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun StreamPickerSheet(
+    streams: List<StreamLink>,
+    onDismiss: () -> Unit,
+    onPlay: (StreamLink) -> Unit,
+    onDownload: (StreamLink) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedQuality by remember { mutableStateOf<StreamQualityCategory?>(null) }
+    var sort by remember { mutableStateOf(StreamSort.BEST_QUALITY) }
+
+    val counts = StreamQualityCategory.values().associateWith { cat ->
+        streams.count { StreamQualityParser.parse(it) == cat }
+    }
+    val filtered = streams.filter { s ->
+        selectedQuality == null || StreamQualityParser.parse(s) == selectedQuality
+    }
+    val sorted = StreamQualityParser.sort(filtered, sort)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF0E0E16),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Pick Stream", style = MaterialTheme.typography.titleLarge, color = TextPrimary, fontWeight = FontWeight.Bold)
+            Text("${streams.size} streams available", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+
+            LazyColumn {
+                item {
+                    androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            FilterChip(
+                                selected = selectedQuality == null,
+                                onClick = { selectedQuality = null },
+                                label = { Text("All (${streams.size})", maxLines = 1) },
+                            )
+                        }
+                        StreamQualityCategory.values().forEach { cat ->
+                            item {
+                                FilterChip(
+                                    selected = selectedQuality == cat,
+                                    onClick = { selectedQuality = cat },
+                                    label = { Text("${cat.label} (${counts[cat] ?: 0})", maxLines = 1) },
+                                    enabled = (counts[cat] ?: 0) > 0,
+                                )
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(8.dp)) }
+                item {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StreamSort.values().forEach { s ->
+                            AssistChip(
+                                onClick = { sort = s },
+                                label = { Text(s.label) },
+                                colors = if (sort == s) androidx.compose.material3.AssistChipDefaults.assistChipColors(containerColor = AccentViolet.copy(alpha = 0.25f)) else androidx.compose.material3.AssistChipDefaults.assistChipColors(),
+                            )
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(8.dp)) }
+                items(sorted, key = { it.id }, contentType = { "stream" }) { stream ->
+                    StreamRowCard(stream, onPlay = { onPlay(stream) }, onDownload = { onDownload(stream) })
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (sorted.isEmpty()) {
+                    item { Text("No streams for this filter", color = TextSecondary) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamRowCard(stream: StreamLink, onPlay: () -> Unit, onDownload: () -> Unit) {
+    val context = LocalContext.current
+    val quality = StreamQualityParser.parse(stream)
+    val badgeColor = when (quality) {
+        StreamQualityCategory.UHD -> Color(0xFF7C5CFC)
+        StreamQualityCategory.FHD -> Color(0xFF00D4FF)
+        StreamQualityCategory.HD -> Color(0xFF22C55E)
+        StreamQualityCategory.SD480 -> Color(0xFFF59E0B)
+        StreamQualityCategory.SD360 -> Color(0xFF94A3B8)
+        StreamQualityCategory.CAM -> Color(0xFFEF4444)
+        StreamQualityCategory.OTHER -> Color(0xFF64748B)
+    }
+    CardContainer {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(stream.providerName.ifBlank { "Addon" }, style = MaterialTheme.typography.labelMedium, color = AccentViolet, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.background(badgeColor.copy(alpha = 0.2f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                    Text(quality.label, style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.Bold)
+                }
+            }
+            Text(stream.name.ifBlank { "Stream" }, style = MaterialTheme.typography.bodyMedium, color = TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                stream.quality?.let { AssistChip(onClick = {}, label = { Text(it) }) }
+                stream.codec?.let { AssistChip(onClick = {}, label = { Text(it) }) }
+                stream.source?.let { AssistChip(onClick = {}, label = { Text(it) }) }
+                stream.sizeBytes?.let { AssistChip(onClick = {}, label = { Text("${String.format(Locale.US, "%.2f", it / (1024.0 * 1024.0 * 1024.0))} GB") }) }
+            }
+            val torrent = stream.sourceType == SourceType.TORRENT
+            if (torrent) {
+                Text("Torrent stream \u2014 use an external torrent client", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            } else if (stream.url == null) {
+                Text("This stream has no playable URL", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+            val adaptive = stream.url?.let { com.everythingmedia.app.download.DownloadStorage.isAdaptiveStream(it) } == true
+            if (!torrent && adaptive) {
+                Text("Adaptive HLS/DASH stream \u2014 download is not supported for segmented streams", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+            val playable = stream.url != null && !torrent
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onPlay,
+                    enabled = playable,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) { Text("Play", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                OutlinedButton(
+                    onClick = { stream.url?.let { com.everythingmedia.app.player.ExternalPlayer.launch(context, it, stream.name, stream.headers) } },
+                    enabled = playable,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) { Text("External", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                OutlinedButton(
+                    onClick = onDownload,
+                    enabled = playable && !adaptive,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) { Text("Download", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                OutlinedButton(
+                    onClick = { stream.url?.let { com.everythingmedia.app.player.ExternalPlayer.downloadExternal(context, it, stream.name, stream.headers) } },
+                    enabled = playable,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) { Text("Ext. Download", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CardContainer(content: @Composable () -> Unit) {
+    androidx.compose.material3.Card(
+        colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = SurfaceDark),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().border(1.dp, BorderSubtle, RoundedCornerShape(12.dp)),
+    ) { content() }
+}
