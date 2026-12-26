@@ -313,10 +313,14 @@ fun DetailScreen(
                     },
                     mediaId = m.id,
                     episodeId = episode?.id,
+                    episodeTitle = episode?.title,
                     mediaType = m.type.name.lowercase(),
                     genres = m.genres,
                     poster = m.poster,
                     providerId = stream.providerId,
+                    introStartMs = episode?.introStartMs,
+                    introEndMs = episode?.introEndMs,
+                    outroStartMs = episode?.outroStartMs,
                 )
                 val encoded = PlayerPayloadCodec.encode(payload)
                 showStreamSheet = false

@@ -14,6 +14,7 @@ import com.everythingmedia.app.data.local.db.RepoEntity
 import com.everythingmedia.app.data.preferences.OrientationMode
 import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.data.security.SecureTokenStore
+import com.everythingmedia.app.domain.model.SkipIntroConfig
 import com.everythingmedia.app.download.DownloadMigrator
 import com.everythingmedia.app.download.DownloadStorage
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -66,6 +67,9 @@ data class BackupFile(
     val wifiOnlyDownloads: Boolean = false,
     val showAdultContent: Boolean = false,
     val videoOrientation: String = OrientationMode.AUTO.storageValue,
+    val skipIntroEnabled: Boolean? = null,
+    val skipIntroStartMs: Long? = null,
+    val skipIntroEndMs: Long? = null,
     val addons: List<BackupAddon> = emptyList(),
     val repos: List<BackupRepo> = emptyList(),
 )
@@ -107,6 +111,9 @@ class SettingsViewModel @Inject constructor(
 
     val videoOrientation: StateFlow<OrientationMode> = settingsRepository.videoOrientation
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OrientationMode.AUTO)
+
+    val skipIntroConfig: StateFlow<SkipIntroConfig> = settingsRepository.skipIntroConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SkipIntroConfig())
 
     private val _openSubtitlesKeyConfigured = MutableStateFlow(false)
     val openSubtitlesKeyConfigured: StateFlow<Boolean> = _openSubtitlesKeyConfigured.asStateFlow()
@@ -187,6 +194,30 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 settingsRepository.setVideoOrientation(mode)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _message.value = "Could not save setting"
+            }
+        }
+    }
+
+    fun setSkipIntroEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setSkipIntroEnabled(enabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _message.value = "Could not save setting"
+            }
+        }
+    }
+
+    fun setSkipIntroWindow(startMs: Long, endMs: Long) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setSkipIntroWindow(startMs, endMs)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -356,11 +387,15 @@ class SettingsViewModel @Inject constructor(
                             priority = repo.priority,
                         )
                     }
+                    val skipIntro = settingsRepository.skipIntroConfig.first()
                     val backup = BackupFile(
                         version = 1,
                         wifiOnlyDownloads = settingsRepository.wifiOnlyDownloads.first(),
                         showAdultContent = settingsRepository.showAdultContent.first(),
                         videoOrientation = settingsRepository.videoOrientation.first().storageValue,
+                        skipIntroEnabled = skipIntro.enabled,
+                        skipIntroStartMs = skipIntro.fallbackStartMs,
+                        skipIntroEndMs = skipIntro.fallbackEndMs,
                         addons = addons,
                         repos = repos,
                     )
@@ -441,6 +476,19 @@ class SettingsViewModel @Inject constructor(
                     settingsRepository.setWifiOnlyDownloads(backup.wifiOnlyDownloads)
                     settingsRepository.setShowAdultContent(backup.showAdultContent)
                     settingsRepository.setVideoOrientation(OrientationMode.fromStorage(backup.videoOrientation))
+                    backup.skipIntroEnabled?.let { settingsRepository.setSkipIntroEnabled(it) }
+                    val backupStart = backup.skipIntroStartMs
+                    val backupEnd = backup.skipIntroEndMs
+                    if (backupStart != null && backupEnd != null) {
+                        val sanitized = SkipIntroConfig.sanitized(
+                            startMs = backupStart,
+                            endMs = backupEnd,
+                        )
+                        settingsRepository.setSkipIntroWindow(
+                            sanitized.fallbackStartMs,
+                            sanitized.fallbackEndMs,
+                        )
+                    }
                     "Imported ${validAddons.size} addons, ${validRepos.size} repositories"
                 }
                 _message.value = summary

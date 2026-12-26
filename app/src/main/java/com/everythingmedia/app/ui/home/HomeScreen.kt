@@ -44,7 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -69,6 +69,7 @@ import androidx.navigation.NavController
 import coil3.compose.AsyncImage
 import com.everythingmedia.app.data.local.db.WatchProgressEntity
 import com.everythingmedia.app.domain.model.MediaItem
+import com.everythingmedia.app.domain.model.CatalogRow
 import com.everythingmedia.app.ui.addons.AddonsViewModel
 import com.everythingmedia.app.ui.theme.Obsidian
 import com.everythingmedia.app.ui.theme.SurfaceDark
@@ -235,7 +236,8 @@ fun HomeScreen(navController: NavController, viewModel: HomeViewModel = hiltView
             }
         }
         catalogRows.forEach { row ->
-            item {
+            val rowIdentity = catalogRowIdentity(row)
+            item(key = "catalog-header:$rowIdentity") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -245,22 +247,25 @@ fun HomeScreen(navController: NavController, viewModel: HomeViewModel = hiltView
                     TextButton(onClick = { navController.navigate("search") }) { Text("See All", color = TextSecondary) }
                 }
             }
-            item {
+            item(key = "catalog-row:$rowIdentity") {
                 LazyRow(
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(row.items, key = { it.id + it.providerId }, contentType = { "poster" }) { media ->
+                    items(row.items, key = { "${it.type}:${it.id}:${it.providerId}" }, contentType = { "poster" }) { media ->
                         PosterCard(media) {
                             navController.navigate(detailRoute(media.type.name, media.id, media.providerId))
                         }
                     }
                 }
             }
-            item { Spacer(Modifier.height(8.dp)) }
+            item(key = "catalog-spacer:$rowIdentity") { Spacer(Modifier.height(8.dp)) }
         }
     }
 }
+
+private fun catalogRowIdentity(row: CatalogRow): String =
+    row.catalog?.let { "${it.addonId}:${it.type}:${it.id}" } ?: "title:${row.title}"
 
 private fun detailRoute(
     type: String,
@@ -384,17 +389,27 @@ private fun HeroBanner(item: MediaItem, onPlay: () -> Unit, onLibrary: () -> Uni
 fun PosterCard(media: MediaItem, onClick: () -> Unit) {
     val interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, label = "scale")
+    // Kept as a State read inside graphicsLayer: the press scale animates in the draw phase
+    // instead of recomposing the card (and its AsyncImage/Text) every animation frame.
+    val scale = animateFloatAsState(if (pressed) 0.97f else 1f, label = "scale")
     val context = LocalContext.current
     val posterModel = remember(media.poster) {
         ImageRequest.Builder(context).data(media.poster).size(Size(240, 360)).crossfade(200).build()
+    }
+    val ratingText = remember(media.rating) {
+        media.rating?.let { String.format(java.util.Locale.US, "★ %.1f", it) }
     }
     Column(Modifier.width(120.dp)) {
         Card(
             onClick = onClick,
             interactionSource = interactionSource,
             shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.scale(scale).clip(RoundedCornerShape(12.dp)),
+            modifier = Modifier
+                .graphicsLayer {
+                    scaleX = scale.value
+                    scaleY = scale.value
+                }
+                .clip(RoundedCornerShape(12.dp)),
             colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         ) {
             Box(Modifier.aspectRatio(2f / 3f)) {
@@ -404,9 +419,9 @@ fun PosterCard(media: MediaItem, onClick: () -> Unit) {
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                 )
-                media.rating?.let {
+                ratingText?.let {
                     Text(
-                        "★ ${"%.1f".format(it)}",
+                        it,
                         modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp)).padding(horizontal = 4.dp, vertical = 2.dp),
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,

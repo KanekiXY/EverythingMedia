@@ -50,7 +50,9 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -270,6 +272,12 @@ fun EpisodesDrawer(
     onQualityBack: () -> Unit,
     onQualityRetry: () -> Unit,
     onDismiss: () -> Unit,
+    title: String = "Episodes",
+    subtitle: String = "Pick an episode to switch source or quality",
+    nextEpisode: Episode? = null,
+    startingEpisodeId: String? = null,
+    nextError: String? = null,
+    onPlayNext: ((Episode) -> Unit)? = null,
 ) {
     BackHandler(enabled = visible) {
         if (qualityEpisode != null) onQualityBack() else onDismiss()
@@ -359,6 +367,12 @@ fun EpisodesDrawer(
                                 onRetry = onRetryEpisodes,
                                 onEpisodeClick = onEpisodeClick,
                                 onClose = onDismiss,
+                                title = title,
+                                subtitle = subtitle,
+                                nextEpisode = nextEpisode,
+                                startingEpisodeId = startingEpisodeId,
+                                nextError = nextError,
+                                onPlayNext = onPlayNext,
                             )
                         } else {
                             QualityPickerContent(
@@ -392,6 +406,12 @@ private fun EpisodesListContent(
     onRetry: () -> Unit,
     onEpisodeClick: (Episode) -> Unit,
     onClose: () -> Unit,
+    title: String,
+    subtitle: String,
+    nextEpisode: Episode?,
+    startingEpisodeId: String?,
+    nextError: String?,
+    onPlayNext: ((Episode) -> Unit)?,
 ) {
     val seasons = remember(episodes) { episodes.mapNotNull { it.season }.distinct().sorted() }
     var selectedSeason by remember(season, seasons) { mutableStateOf(season) }
@@ -410,9 +430,9 @@ private fun EpisodesListContent(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("Episodes", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+            Text(title, style = MaterialTheme.typography.titleLarge, color = TextPrimary)
             Text(
-                "Pick an episode to switch source or quality",
+                subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
             )
@@ -420,6 +440,16 @@ private fun EpisodesListContent(
         IconButton(onClick = onClose) {
             Icon(Icons.Filled.Close, contentDescription = "Close episodes", tint = TextPrimary)
         }
+    }
+
+    if (nextEpisode != null && onPlayNext != null) {
+        Spacer(Modifier.height(8.dp))
+        UpNextCard(
+            episode = nextEpisode,
+            starting = startingEpisodeId == nextEpisode.id,
+            error = nextError,
+            onPlay = { onPlayNext(nextEpisode) },
+        )
     }
 
     if (seasons.size > 1) {
@@ -440,9 +470,7 @@ private fun EpisodesListContent(
 
     Spacer(Modifier.height(8.dp))
     when {
-        loading -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            repeat(6) { DrawerSkeletonRow() }
-        }
+        loading -> DrawerSkeletonList(count = 6)
 
         error != null -> DrawerMessage(
             icon = Icons.Filled.ErrorOutline,
@@ -471,6 +499,81 @@ private fun EpisodesListContent(
                     episode = episode,
                     isCurrent = episode.id == currentEpisodeId,
                     onClick = { onEpisodeClick(episode) },
+                )
+            }
+        }
+    }
+}
+
+/** Compact next-episode callout in the Up Next drawer with instant handoff state. */
+@Composable
+private fun UpNextCard(
+    episode: Episode,
+    starting: Boolean,
+    error: String?,
+    onPlay: () -> Unit,
+) {
+    val code = episode.episode?.let { "E${it.toString().padStart(2, '0')}" }
+    val heading = listOfNotNull(code, episode.title.takeIf { it.isNotBlank() })
+        .joinToString(" \u00b7 ")
+        .ifBlank { "Next episode" }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = SurfaceElevated,
+    ) {
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    Icons.Filled.SkipNext,
+                    contentDescription = null,
+                    tint = AccentViolet,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "UP NEXT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentViolet,
+                        maxLines = 1,
+                    )
+                    Text(
+                        heading,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Button(
+                    onClick = onPlay,
+                    enabled = !starting,
+                    modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                ) {
+                    if (starting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Text(if (error != null) "Retry" else "Play")
+                    }
+                }
+            }
+            if (error != null) {
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -612,7 +715,7 @@ private fun QualityPickerContent(
                 )
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(2.dp))
-                repeat(4) { DrawerSkeletonRow(height = 58) }
+                DrawerSkeletonList(count = 4, height = 58)
             }
         }
 
@@ -774,8 +877,15 @@ private fun DrawerMessage(
     }
 }
 
+/**
+ * One shared pulse animation drives every skeleton row. Previously each row owned its own
+ * infinite transition (4-6 concurrent frame callbacks for a single loading list).
+ */
 @Composable
-private fun DrawerSkeletonRow(height: Int = 60) {
+private fun DrawerSkeletonList(
+    count: Int,
+    height: Int = 60,
+) {
     val transition = rememberInfiniteTransition(label = "drawerSkeleton")
     val alpha by transition.animateFloat(
         initialValue = 0.25f,
@@ -786,6 +896,16 @@ private fun DrawerSkeletonRow(height: Int = 60) {
         ),
         label = "drawerSkeletonAlpha",
     )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        repeat(count) { DrawerSkeletonRow(height = height, alpha = alpha) }
+    }
+}
+
+@Composable
+private fun DrawerSkeletonRow(
+    height: Int = 60,
+    alpha: Float = 0.4f,
+) {
     Row(
         Modifier
             .fillMaxWidth()

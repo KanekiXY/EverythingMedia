@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
@@ -15,12 +16,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import com.everythingmedia.app.data.preferences.OrientationMode
+import com.everythingmedia.app.domain.model.SkipIntroConfig
 import com.everythingmedia.app.ui.theme.TextSecondary
 
 @Composable
@@ -32,6 +35,7 @@ fun SettingsScreen(
     val wifiOnly by viewModel.wifiOnlyDownloads.collectAsStateWithLifecycle()
     val showAdult by viewModel.showAdultContent.collectAsStateWithLifecycle()
     val videoOrientation by viewModel.videoOrientation.collectAsStateWithLifecycle()
+    val skipIntroConfig by viewModel.skipIntroConfig.collectAsStateWithLifecycle()
     val openSubtitlesConfigured by viewModel.openSubtitlesKeyConfigured.collectAsStateWithLifecycle()
     val debridConfigured by viewModel.debridTokenConfigured.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
@@ -239,6 +243,23 @@ fun SettingsScreen(
                     )
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ListItem(
+                headlineContent = { Text("Skip Intro") },
+                supportingContent = {
+                    Text("Show a Skip Intro button during detected intros. Falls back to the window below for series without timestamp metadata.")
+                },
+                trailingContent = {
+                    Switch(
+                        checked = skipIntroConfig.enabled,
+                        onCheckedChange = viewModel::setSkipIntroEnabled,
+                    )
+                },
+            )
+            SkipIntroWindowEditor(
+                config = skipIntroConfig,
+                onSave = viewModel::setSkipIntroWindow,
+            )
         }
 
         SettingsSectionHeader("Storage & Performance")
@@ -338,6 +359,84 @@ fun SettingsScreen(
             ) { Text("Import") }
         }
         Spacer(Modifier.height(28.dp))
+    }
+}
+
+@Composable
+private fun SkipIntroWindowEditor(
+    config: SkipIntroConfig,
+    onSave: (Long, Long) -> Unit,
+) {
+    var startText by remember(config.fallbackStartMs) {
+        mutableStateOf((config.fallbackStartMs / 1000L).toString())
+    }
+    var endText by remember(config.fallbackEndMs) {
+        mutableStateOf((config.fallbackEndMs / 1000L).toString())
+    }
+    var error by remember { mutableStateOf<String?>(null) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            "Fallback Intro Window (series without metadata)",
+            style = MaterialTheme.typography.labelLarge,
+            color = TextSecondary,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = startText,
+                onValueChange = {
+                    startText = it.filter(Char::isDigit).take(5)
+                    error = null
+                },
+                label = { Text("Start (s)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+                value = endText,
+                onValueChange = {
+                    endText = it.filter(Char::isDigit).take(5)
+                    error = null
+                },
+                label = { Text("End (s)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    val startSeconds = startText.toLongOrNull()
+                    val endSeconds = endText.toLongOrNull()
+                    val maxSeconds = SkipIntroConfig.MAX_WINDOW_MS / 1000L
+                    if (startSeconds == null || endSeconds == null ||
+                        startSeconds < 0L || endSeconds <= startSeconds || endSeconds > maxSeconds
+                    ) {
+                        error = "Enter valid seconds: end must be after start and within 30 minutes."
+                    } else {
+                        error = null
+                        onSave(startSeconds * 1000L, endSeconds * 1000L)
+                    }
+                },
+                modifier = Modifier.align(Alignment.CenterVertically).heightIn(min = 44.dp),
+            ) { Text("Save") }
+        }
+        Text(
+            "Used when an episode has no intro markers. Defaults to 0–90 seconds.",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+        )
+        error?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }
 

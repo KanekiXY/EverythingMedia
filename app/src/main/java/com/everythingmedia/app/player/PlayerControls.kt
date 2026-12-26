@@ -46,7 +46,9 @@ import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.ScreenLockLandscape
 import androidx.compose.material.icons.filled.ScreenLockPortrait
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
@@ -333,6 +335,8 @@ fun PlayerBottomControls(
     onExternalDownload: () -> Unit,
     onSpeed: () -> Unit,
     onEpisodes: () -> Unit,
+    onUpNext: () -> Unit,
+    onHideControls: () -> Unit,
     onToggleOrientationLock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -368,11 +372,19 @@ fun PlayerBottomControls(
                 )
             }
             if (isSeries) {
-                item {
+                item(key = "episodes") {
                     DeckIcon(
                         icon = Icons.Filled.PlaylistPlay,
                         label = "Episodes",
                         onClick = onEpisodes,
+                    )
+                }
+                item(key = "up_next") {
+                    DeckIcon(
+                        icon = Icons.Filled.SkipNext,
+                        label = "Up Next",
+                        contentDescription = "Up next episodes",
+                        onClick = onUpNext,
                     )
                 }
             }
@@ -426,6 +438,14 @@ fun PlayerBottomControls(
             }
             item {
                 DeckIcon(icon = Icons.Filled.Download, label = "Download", onClick = onExternalDownload)
+            }
+            item(key = "hide_controls") {
+                DeckIcon(
+                    icon = Icons.Filled.VisibilityOff,
+                    label = "Hide",
+                    contentDescription = "Hide controls for clean fullscreen",
+                    onClick = onHideControls,
+                )
             }
         }
     }

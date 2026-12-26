@@ -32,6 +32,10 @@ data class PlayerPayload(
     val poster: String? = null,
     val providerId: String? = null,
     val episodeTitle: String? = null,
+    /** Optional intro/outro markers in milliseconds from metadata; null falls back to settings. */
+    val introStartMs: Long? = null,
+    val introEndMs: Long? = null,
+    val outroStartMs: Long? = null,
 )
 
 /**
@@ -41,6 +45,7 @@ data class PlayerPayload(
  */
 fun PlayerPayload.forEpisode(episode: Episode, stream: StreamLink): PlayerPayload {
     val streamUrl = stream.url ?: url
+    val sameEpisode = episodeId != null && episode.id == episodeId
     return copy(
         url = streamUrl,
         headers = stream.headers,
@@ -49,6 +54,11 @@ fun PlayerPayload.forEpisode(episode: Episode, stream: StreamLink): PlayerPayloa
         episodeId = episode.id,
         episodeTitle = episode.title.takeIf { it.isNotBlank() },
         providerId = stream.providerId.ifBlank { providerId },
+        // Switching quality for the same episode keeps markers already present on the payload;
+        // switching episodes never carries the previous episode's intro/outro timestamps over.
+        introStartMs = episode.introStartMs ?: introStartMs.takeIf { sameEpisode },
+        introEndMs = episode.introEndMs ?: introEndMs.takeIf { sameEpisode },
+        outroStartMs = episode.outroStartMs ?: outroStartMs.takeIf { sameEpisode },
         subtitles = stream.subtitles.map { sub ->
             PlayerSubtitle(
                 url = sub.url,

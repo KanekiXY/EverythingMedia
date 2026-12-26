@@ -4,8 +4,10 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.everythingmedia.app.domain.model.SkipIntroConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -26,6 +28,9 @@ class SettingsRepository @Inject constructor(
     private val videoOrientationKey = stringPreferencesKey("default_video_orientation")
     private val downloadsTreeUriKey = stringPreferencesKey("downloads_tree_uri")
     private val downloadsTreeNameKey = stringPreferencesKey("downloads_tree_name")
+    private val skipIntroEnabledKey = booleanPreferencesKey("skip_intro_enabled")
+    private val skipIntroStartMsKey = longPreferencesKey("skip_intro_start_ms")
+    private val skipIntroEndMsKey = longPreferencesKey("skip_intro_end_ms")
 
     private val prefs = context.settingsDataStore.data
         .catch { error ->
@@ -54,8 +59,29 @@ class SettingsRepository @Inject constructor(
         it[downloadsTreeNameKey]?.takeIf { value -> value.isNotBlank() }
     }.distinctUntilChanged()
 
+    /** Skip Intro toggle + fallback window used for series without intro timestamp metadata. */
+    val skipIntroConfig: Flow<SkipIntroConfig> = prefs.map { values ->
+        SkipIntroConfig.sanitized(
+            enabled = values[skipIntroEnabledKey] ?: true,
+            startMs = values[skipIntroStartMsKey] ?: SkipIntroConfig.DEFAULT_FALLBACK_START_MS,
+            endMs = values[skipIntroEndMsKey] ?: SkipIntroConfig.DEFAULT_FALLBACK_END_MS,
+        )
+    }.distinctUntilChanged()
+
     suspend fun setWifiOnlyDownloads(enabled: Boolean) {
         context.settingsDataStore.edit { it[wifiOnlyKey] = enabled }
+    }
+
+    suspend fun setSkipIntroEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[skipIntroEnabledKey] = enabled }
+    }
+
+    suspend fun setSkipIntroWindow(startMs: Long, endMs: Long) {
+        val sanitized = SkipIntroConfig.sanitized(enabled = true, startMs = startMs, endMs = endMs)
+        context.settingsDataStore.edit { values ->
+            values[skipIntroStartMsKey] = sanitized.fallbackStartMs
+            values[skipIntroEndMsKey] = sanitized.fallbackEndMs
+        }
     }
 
     suspend fun setShowAdultContent(enabled: Boolean) {

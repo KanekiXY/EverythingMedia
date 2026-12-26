@@ -305,10 +305,19 @@ class HomeViewModel @Inject constructor(
         if (filtered.isEmpty()) return
         _catalogRows.update { current ->
             val merged = current.toMutableList()
+            // Single index pass: previously every incoming row linearly scanned the existing
+            // list while rebuilding each row key for every comparison (O(n*m) string work).
+            val indexByKey = HashMap<String, Int>(current.size * 2)
+            current.forEachIndexed { index, row -> indexByKey[rowKey(row)] = index }
             filtered.forEach { row ->
                 val key = rowKey(row)
-                val index = merged.indexOfFirst { rowKey(it) == key }
-                if (index >= 0) merged[index] = row else merged.add(row)
+                val existingIndex = indexByKey[key]
+                if (existingIndex != null) {
+                    merged[existingIndex] = row
+                } else {
+                    indexByKey[key] = merged.size
+                    merged.add(row)
+                }
             }
             merged.toList()
         }

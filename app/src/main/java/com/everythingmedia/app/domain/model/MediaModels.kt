@@ -68,6 +68,10 @@ data class Episode(
     val thumbnail: String? = null,
     val released: String? = null,
     val runtime: String? = null,
+    /** Optional intro/outro markers in milliseconds supplied by the metadata source. */
+    val introStartMs: Long? = null,
+    val introEndMs: Long? = null,
+    val outroStartMs: Long? = null,
 )
 
 @Immutable
@@ -261,6 +265,9 @@ data class StremioVideo(
     val thumbnail: String? = null,
     val released: String? = null,
     val runtime: String? = null,
+    val introStartMs: Long? = null,
+    val introEndMs: Long? = null,
+    val outroStartMs: Long? = null,
 )
 
 @Serializable

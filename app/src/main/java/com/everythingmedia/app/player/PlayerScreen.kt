@@ -13,17 +13,30 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.HighQuality
@@ -31,23 +44,32 @@ import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.ScreenLockLandscape
 import androidx.compose.material.icons.filled.ScreenLockPortrait
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,10 +79,19 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem as ExoMediaItem
@@ -78,13 +109,21 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.everythingmedia.app.data.preferences.OrientationMode
 import com.everythingmedia.app.domain.model.Episode
+import com.everythingmedia.app.domain.model.EpisodeOrdering
+import com.everythingmedia.app.domain.model.SkipIntroPolicy
+import com.everythingmedia.app.domain.model.SkipIntroWindow
+import com.everythingmedia.app.ui.theme.AccentVioletLight
+import com.everythingmedia.app.util.FormatUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+private const val AUTO_HIDE_DELAY_MS = 4_000L
 
 /** Compact translucent HUD pill shown during vertical gestures, scrubbing and quick actions. */
 sealed class PlayerHud {
@@ -147,6 +186,7 @@ fun PlayerScreen(
     }
     val gestureTracker = remember { GestureTracker() }
     val savedOrientation by viewModel.videoOrientation.collectAsStateWithLifecycle()
+    val skipIntroConfig by viewModel.skipIntroConfig.collectAsStateWithLifecycle()
 
     // When a handoff preserving position is requested (same episode, new quality) this is the
     // exact position to start from; otherwise stored resume progress is used for the episode.
@@ -156,10 +196,12 @@ fun PlayerScreen(
     }
     var isPlaying by remember(payload.url) { mutableStateOf(false) }
     var playbackError by remember(payload.url) { mutableStateOf<String?>(null) }
-    // Position and HUD are read only inside dedicated child composables (seek bar section and
-    // HUD overlay) so 4 Hz ticker updates / drag gestures never recompose the whole player.
+    // Position and HUD are read only inside dedicated child composables (seek bar section,
+    // HUD overlay, Skip Intro pill) / derived state so 4 Hz ticker updates never recompose the
+    // whole player.
     val positionState = remember(payload.url) { mutableLongStateOf(0L) }
     var durationMs by remember(payload.url) { mutableLongStateOf(C.TIME_UNSET) }
+    var playerState by remember(payload.url) { mutableIntStateOf(Player.STATE_IDLE) }
     var audioTracks by remember(payload.url) { mutableStateOf<List<AudioTrackInfo>>(emptyList()) }
     var textTracks by remember(payload.url) { mutableStateOf<List<TextTrackInfo>>(emptyList()) }
 
@@ -171,13 +213,23 @@ fun PlayerScreen(
     var activeSubtitleLanguage by remember(payload.url) { mutableStateOf<String?>(null) }
     var activeSubtitleLabel by remember(payload.url) { mutableStateOf<String?>(null) }
 
-    var showControls by remember { mutableStateOf(true) }
+    var controlsState by remember { mutableStateOf(PlayerControlsState()) }
+    val showControls = controlsState.showControls
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudioTracks by remember { mutableStateOf(false) }
     var showSpeed by remember { mutableStateOf(false) }
     var showEpisodes by remember { mutableStateOf(false) }
+    var episodesFocusUpNext by remember { mutableStateOf(false) }
     val hudState: MutableState<PlayerHud?> = remember { mutableStateOf(null) }
-    var interactionTick by remember { mutableLongStateOf(0L) }
+    // Passed as a State object into ControlsAutoHideEffect so bumps restart the auto-hide timer
+    // without recomposing PlayerScreen.
+    val interactionTick = remember { mutableLongStateOf(0L) }
+    var introSkipped by remember(
+        payload.mediaId,
+        payload.episodeId,
+        payload.season,
+        payload.episode,
+    ) { mutableStateOf(false) }
 
     // Episodes drawer + in-player quality picker state.
     var episodes by remember(payload.mediaId, payload.mediaType) { mutableStateOf<List<Episode>>(emptyList()) }
@@ -187,6 +239,53 @@ fun PlayerScreen(
     var qualityTarget by remember { mutableStateOf<Episode?>(null) }
     var qualityState by remember { mutableStateOf<QualityPickerState>(QualityPickerState.Idle) }
     var qualityRequestTick by remember { mutableIntStateOf(0) }
+    var upNextStartingId by remember(payload.url) { mutableStateOf<String?>(null) }
+    var upNextError by remember(payload.url) { mutableStateOf<String?>(null) }
+    var upNextDismissed by remember(
+        payload.mediaId,
+        payload.episodeId,
+        payload.season,
+        payload.episode,
+    ) { mutableStateOf(false) }
+
+    val isSeries = payload.mediaId?.isNotBlank() == true &&
+        SkipIntroPolicy.isSeriesType(payload.mediaType)
+    val nextEpisode = remember(episodes, payload.episodeId, payload.season, payload.episode) {
+        EpisodeOrdering.nextEpisode(
+            videos = episodes,
+            currentEpisodeId = payload.episodeId,
+            currentSeason = payload.season,
+            currentEpisode = payload.episode,
+        )
+    }
+    val introWindow = remember(
+        payload.url,
+        payload.mediaType,
+        payload.introStartMs,
+        payload.introEndMs,
+        durationMs,
+        skipIntroConfig,
+    ) {
+        SkipIntroPolicy.resolveWindow(
+            mediaType = payload.mediaType,
+            durationMs = durationMs,
+            introStartMs = payload.introStartMs,
+            introEndMs = payload.introEndMs,
+            config = skipIntroConfig,
+        )
+    }
+    // Derived state flips only when crossing into the credits window (or playback ends), so the
+    // 250 ms position ticker never recomposes the screen or prompt.
+    val isNearEnd by remember(payload.url, durationMs, isSeries, payload.outroStartMs) {
+        derivedStateOf {
+            isSeries && UpNextPolicy.isNearEnd(
+                positionMs = positionState.longValue,
+                durationMs = durationMs,
+                playbackEnded = playerState == Player.STATE_ENDED,
+                outroStartMs = payload.outroStartMs,
+            )
+        }
+    }
 
     // Building the playback key walks headers/subtitles, so keep it stable across recompositions.
     val playerKey = remember(payload) { payload.playbackKey() }
@@ -437,18 +536,20 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                playerState = playbackState
                 when (playbackState) {
                     Player.STATE_READY -> {
                         val duration = exoPlayer.duration
                         if (duration != C.TIME_UNSET && duration > 0L) durationMs = duration
                     }
                     Player.STATE_ENDED -> {
-                        showControls = true
+                        controlsState = PlayerOverlayPolicy.onPlaybackEnded(controlsState)
                         val duration = exoPlayer.duration
                         if (duration != C.TIME_UNSET && duration > 0L) {
                             viewModel.saveProgress(payload, duration, duration)
                         }
                     }
+                    Player.STATE_IDLE, Player.STATE_BUFFERING -> Unit
                 }
             }
 
@@ -466,6 +567,7 @@ fun PlayerScreen(
         }
         // Re-sync UI state when a retained player is attached after activity recreation.
         isPlaying = exoPlayer.isPlaying
+        playerState = exoPlayer.playbackState
         playbackError = exoPlayer.playerError?.localizedMessage
         positionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
         val currentDuration = exoPlayer.duration
@@ -530,21 +632,30 @@ fun PlayerScreen(
     }
 
     // ---------------------------------------------------------------------------------------
-    // Controls auto-hide after 4s of inactivity while playing (paused while overlays are open)
+    // Controls auto-hide after 4s of inactivity while playing (paused while overlays are open).
+    // The interaction counter is read via snapshotFlow inside the effect, so activity bumps do
+    // not recompose PlayerScreen.
     // ---------------------------------------------------------------------------------------
     val overlayOpen = showSubtitles || showAudioTracks || showSpeed || showEpisodes
-    LaunchedEffect(showControls, isPlaying, interactionTick, overlayOpen) {
-        if (showControls && isPlaying && !overlayOpen) {
-            delay(4000)
-            showControls = false
-        }
+    ControlsAutoHideEffect(
+        showControls = showControls,
+        isPlaying = isPlaying,
+        overlayOpen = overlayOpen,
+        interactionTick = interactionTick,
+        onAutoHide = { controlsState = PlayerOverlayPolicy.onAutoHide(controlsState) },
+    )
+
+    // Hide the player deck and every secondary popup for an uninterrupted fullscreen view.
+    BackHandler(enabled = controlsState.cleanFullscreen) {
+        controlsState = PlayerOverlayPolicy.onBack(controlsState) ?: controlsState
+        interactionTick.longValue++
     }
 
     // ---------------------------------------------------------------------------------------
     // Actions wired to the deck
     // ---------------------------------------------------------------------------------------
     fun bumpInteraction() {
-        interactionTick++
+        interactionTick.longValue++
     }
 
     fun togglePlay() {
@@ -552,7 +663,13 @@ fun PlayerScreen(
         if (exoPlayer.isPlaying) {
             exoPlayer.pause()
         } else {
-            if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
+            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                exoPlayer.seekTo(0L)
+                positionState.longValue = 0L
+                introSkipped = false
+                upNextDismissed = false
+                upNextError = null
+            }
             playbackError = null
             exoPlayer.playWhenReady = true
             exoPlayer.play()
@@ -712,6 +829,35 @@ fun PlayerScreen(
         }
     }
 
+    fun openEpisodesDrawer(focusUpNext: Boolean) {
+        bumpInteraction()
+        qualityTarget = null
+        qualityState = QualityPickerState.Idle
+        episodesFocusUpNext = focusUpNext
+        showEpisodes = true
+    }
+
+    fun retryEpisodes() {
+        bumpInteraction()
+        episodesError = null
+        episodesRequestTick++
+    }
+
+    /** Deck Hide Controls: immediately closes every overlay and enters clean fullscreen. */
+    fun hideControlsForFullscreen() {
+        gestureTracker.pendingToggle?.cancel()
+        gestureTracker.hudHideJob?.cancel()
+        hudState.value = null
+        showSubtitles = false
+        showAudioTracks = false
+        showSpeed = false
+        showEpisodes = false
+        qualityTarget = null
+        qualityState = QualityPickerState.Idle
+        episodesFocusUpNext = false
+        controlsState = PlayerOverlayPolicy.onHideControls()
+    }
+
     fun toggleOrientationLock() {
         bumpInteraction()
         val next = if (savedOrientation == OrientationMode.AUTO) {
@@ -760,6 +906,8 @@ fun PlayerScreen(
         val nextPayload = payload.forEpisode(episode, stream)
         val keepPosition = if (sameEpisode) currentPosition else null
         bumpInteraction()
+        upNextError = null
+        episodesFocusUpNext = false
         closeEpisodesDrawer()
         playbackError = null
         onSwitchPayload(nextPayload, keepPosition)
@@ -771,8 +919,71 @@ fun PlayerScreen(
         showHudTemporarily(1_400)
     }
 
-    LaunchedEffect(showEpisodes, episodesRequestTick) {
-        if (!showEpisodes) return@LaunchedEffect
+    /**
+     * Instant Up Next handoff: resolves (or reuses the near-end prefetched) quality options and
+     * starts the recommended source without an intermediate picker. The target episode is always
+     * started from the beginning (no position carry-over).
+     */
+    fun playEpisodeInstantly(episode: Episode) {
+        if (upNextStartingId != null) return
+        bumpInteraction()
+        upNextError = null
+        upNextStartingId = episode.id
+        scope.launch {
+            try {
+                val result = viewModel.loadEpisodeQualities(
+                    episode = episode,
+                    mediaId = payload.mediaId,
+                    mediaType = payload.mediaType,
+                    providerId = payload.providerId,
+                )
+                if (!viewModel.isCurrentPlayer(exoPlayer)) return@launch
+                val option = result.getOrNull()?.firstOrNull()
+                when {
+                    result.isFailure -> {
+                        upNextStartingId = null
+                        upNextError = result.exceptionOrNull()?.message ?: "Couldn't find a source"
+                    }
+                    option == null -> {
+                        upNextStartingId = null
+                        upNextError = "No playable source found"
+                    }
+                    else -> {
+                        upNextStartingId = null
+                        selectQuality(episode, option)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                upNextStartingId = null
+                upNextError = e.message ?: "Couldn't find a source"
+            }
+        }
+    }
+
+    /** Skips to the resolved intro end, hides the pill and restarts the controls auto-hide timer. */
+    fun skipIntro() {
+        val window = introWindow ?: return
+        gestureTracker.pendingToggle?.cancel()
+        introSkipped = true
+        val playerDuration = exoPlayer.duration
+            .takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: durationMs.takeIf { it > 0L }
+        val target = SkipIntroPolicy.skipTarget(window).let { end ->
+            if (playerDuration != null) end.coerceAtMost(playerDuration) else end
+        }
+        exoPlayer.seekTo(target)
+        positionState.longValue = target
+        bumpInteraction()
+        saveProgress(target)
+        hudState.value = PlayerHud.Label("Intro skipped", Icons.Filled.SkipNext)
+        showHudTemporarily(1_200)
+    }
+
+    val episodesNeeded = showEpisodes || isNearEnd
+    LaunchedEffect(episodesNeeded, episodesRequestTick) {
+        if (!episodesNeeded) return@LaunchedEffect
         if (episodes.isNotEmpty() || episodesLoading) return@LaunchedEffect
         episodesLoading = true
         episodesError = null
@@ -793,6 +1004,20 @@ fun PlayerScreen(
         } finally {
             episodesLoading = false
         }
+    }
+
+    // Warm the next episode's source list as credits approach (or when the Up Next drawer opens)
+    // so tapping Play Next hands off immediately. Coalesced/cached by PlayerViewModel.
+    LaunchedEffect(isNearEnd, showEpisodes, episodesFocusUpNext, nextEpisode?.id, payload.url) {
+        if (!isSeries) return@LaunchedEffect
+        val next = nextEpisode ?: return@LaunchedEffect
+        if (!isNearEnd && !(showEpisodes && episodesFocusUpNext)) return@LaunchedEffect
+        viewModel.loadEpisodeQualities(
+            episode = next,
+            mediaId = payload.mediaId,
+            mediaType = payload.mediaType,
+            providerId = payload.providerId,
+        )
     }
 
     LaunchedEffect(showEpisodes, qualityTarget, qualityRequestTick) {
@@ -830,10 +1055,18 @@ fun PlayerScreen(
         baseEpisodeLabel,
         payload.episodeTitle?.takeIf { it.isNotBlank() },
     ).joinToString(" \u00b7 ").takeIf { it.isNotBlank() }
-    val isSeries = payload.mediaId?.isNotBlank() == true &&
-        payload.mediaType?.lowercase() in setOf("series", "anime", "tv")
     val subtitlesActive = textTracks.any { it.selected }
-    val audioMultiple = audioTracks.size > 1
+    val skipIntroSuppressed = controlsState.cleanFullscreen || overlayOpen
+    val upNextListError = if (episodes.isEmpty()) episodesError else null
+    val upNextPromptLoading = episodesLoading && episodes.isEmpty()
+    val upNextPromptVisible = UpNextPolicy.shouldShowPrompt(
+        nearEnd = isNearEnd,
+        isSeries = isSeries,
+        suppressed = controlsState.cleanFullscreen || overlayOpen || upNextDismissed,
+        hasNextEpisode = nextEpisode != null,
+        loading = upNextPromptLoading,
+        errorMessage = upNextListError,
+    )
 
     Box(
         modifier = Modifier
@@ -994,12 +1227,12 @@ fun PlayerScreen(
                                     )
                                     showHudTemporarily()
                                 } else {
-                                    // Single tap: toggle the deck after the double-tap window.
+                                    // Single tap: toggle/restore the deck after the double-tap window.
                                     gestureTracker.lastTapUpTime = now
                                     gestureTracker.pendingToggle?.cancel()
                                     gestureTracker.pendingToggle = scope.launch {
                                         delay(300L)
-                                        showControls = !showControls
+                                        controlsState = PlayerOverlayPolicy.onSingleTap(controlsState)
                                     }
                                 }
                             }
@@ -1098,12 +1331,9 @@ fun PlayerScreen(
                         bumpInteraction()
                         showSpeed = true
                     },
-                    onEpisodes = {
-                        bumpInteraction()
-                        qualityTarget = null
-                        qualityState = QualityPickerState.Idle
-                        showEpisodes = true
-                    },
+                    onEpisodes = { openEpisodesDrawer(focusUpNext = false) },
+                    onUpNext = { openEpisodesDrawer(focusUpNext = true) },
+                    onHideControls = ::hideControlsForFullscreen,
                     onToggleOrientationLock = ::toggleOrientationLock,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
@@ -1116,6 +1346,43 @@ fun PlayerScreen(
             modifier = Modifier
                 .align(Alignment.Center)
                 .padding(top = 96.dp),
+        )
+
+        // 5b) Skip Intro pill: positioned top-end so it never collides with the deck or
+        //     Up Next prompt; hidden in clean fullscreen and while an overlay owns focus.
+        SkipIntroOverlay(
+            positionMs = positionState,
+            window = introWindow,
+            skipped = introSkipped,
+            suppressed = skipIntroSuppressed,
+            onSkip = ::skipIntro,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .windowInsetsPadding(
+                    playerSafeAreaInsets().only(WindowInsetsSides.Top + WindowInsetsSides.End),
+                )
+                .padding(top = 64.dp, end = 16.dp),
+        )
+
+        // 5c) Near-end Up Next prompt with instant handoff and loading/error states.
+        UpNextPrompt(
+            visible = upNextPromptVisible,
+            loading = upNextPromptLoading,
+            listError = upNextListError,
+            nextEpisode = nextEpisode,
+            starting = nextEpisode != null && upNextStartingId == nextEpisode.id,
+            playError = if (nextEpisode != null && upNextStartingId == null) upNextError else null,
+            onPlayNext = { nextEpisode?.let(::playEpisodeInstantly) },
+            onEpisodes = { openEpisodesDrawer(focusUpNext = true) },
+            onRetryLoad = ::retryEpisodes,
+            onDismiss = { upNextDismissed = true },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(
+                    playerSafeAreaInsets().only(WindowInsetsSides.End + WindowInsetsSides.Bottom),
+                )
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 112.dp),
         )
 
         // 6) Sheets.
@@ -1167,11 +1434,7 @@ fun PlayerScreen(
             episodes = episodes,
             loading = episodesLoading,
             error = episodesError,
-            onRetryEpisodes = {
-                bumpInteraction()
-                episodesError = null
-                episodesRequestTick++
-            },
+            onRetryEpisodes = ::retryEpisodes,
             qualityEpisode = qualityTarget,
             qualityState = qualityState,
             currentUrl = payload.url,
@@ -1193,7 +1456,264 @@ fun PlayerScreen(
                 qualityRequestTick++
             },
             onDismiss = { closeEpisodesDrawer() },
+            title = if (episodesFocusUpNext) "Up Next" else "Episodes",
+            subtitle = if (episodesFocusUpNext) {
+                "Next episode and episodes in this season"
+            } else {
+                "Pick an episode to switch source or quality"
+            },
+            nextEpisode = nextEpisode,
+            startingEpisodeId = upNextStartingId,
+            nextError = upNextError,
+            onPlayNext = { episode -> playEpisodeInstantly(episode) },
         )
+    }
+}
+
+/**
+ * Isolated auto-hide timer. [interactionTick] is a State object read only through snapshotFlow,
+ * so deck touches/taps restart the timer without recomposing PlayerScreen.
+ */
+@Composable
+private fun ControlsAutoHideEffect(
+    showControls: Boolean,
+    isPlaying: Boolean,
+    overlayOpen: Boolean,
+    interactionTick: State<Long>,
+    onAutoHide: () -> Unit,
+) {
+    val currentOnAutoHide by rememberUpdatedState(onAutoHide)
+    LaunchedEffect(showControls, isPlaying, overlayOpen) {
+        if (!showControls || !isPlaying || overlayOpen) return@LaunchedEffect
+        snapshotFlow { interactionTick.value }.collectLatest {
+            delay(AUTO_HIDE_DELAY_MS)
+            currentOnAutoHide()
+        }
+    }
+}
+
+/**
+ * Skip Intro pill. Position is read through derivedStateOf scoped to this composable, so the
+ * 4 Hz position ticker only invalidates the tiny visibility boolean and never recomposes the
+ * player screen. TalkBack gets an explicit label and target time.
+ */
+@Composable
+private fun SkipIntroOverlay(
+    positionMs: State<Long>,
+    window: SkipIntroWindow?,
+    skipped: Boolean,
+    suppressed: Boolean,
+    onSkip: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val visible by remember(positionMs, window, skipped, suppressed) {
+        derivedStateOf {
+            SkipIntroPolicy.shouldShow(
+                positionMs = positionMs.value,
+                window = window,
+                skipped = skipped,
+                suppressed = suppressed,
+            )
+        }
+    }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        val safeWindow = window ?: return@AnimatedVisibility
+        val endLabel = remember(safeWindow.endMs) { FormatUtils.formatMillis(safeWindow.endMs) }
+        Surface(
+            onClick = onSkip,
+            shape = RoundedCornerShape(50),
+            color = Color(0xE6121120),
+            contentColor = Color.White,
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .semantics {
+                    contentDescription = "Skip intro"
+                    stateDescription = "Jumps to $endLabel"
+                    role = Role.Button
+                },
+        ) {
+            Row(
+                Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    Icons.Filled.SkipNext,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
+                )
+                Text(
+                    "Skip Intro",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Near-end Up Next prompt: announces itself politely to accessibility services and handles
+ * loading, empty (hidden), error/retry and in-flight handoff states without recomposing on
+ * position ticks.
+ */
+@Composable
+private fun UpNextPrompt(
+    visible: Boolean,
+    loading: Boolean,
+    listError: String?,
+    nextEpisode: Episode?,
+    starting: Boolean,
+    playError: String?,
+    onPlayNext: () -> Unit,
+    onEpisodes: () -> Unit,
+    onRetryLoad: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xF0121120),
+            contentColor = Color.White,
+            shadowElevation = 10.dp,
+            modifier = Modifier
+                .widthIn(max = 340.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        ) {
+            Column(
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.SkipNext,
+                        contentDescription = null,
+                        tint = AccentVioletLight,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        "Up Next",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AccentVioletLight,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Dismiss up next",
+                            tint = Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                when {
+                    loading -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = AccentVioletLight,
+                        )
+                        Text(
+                            "Finding next episode\u2026",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.85f),
+                        )
+                    }
+
+                    listError != null && nextEpisode == null -> {
+                        Text(
+                            "Couldn't load the next episode.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFF8A80),
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(
+                                onClick = onRetryLoad,
+                                modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                            ) { Text("Retry") }
+                            TextButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                            ) { Text("Not now", color = Color.White.copy(alpha = 0.75f)) }
+                        }
+                    }
+
+                    nextEpisode != null -> {
+                        val code = nextEpisode.episode?.let { "E${it.toString().padStart(2, '0')}" }
+                        val label = listOfNotNull(
+                            code,
+                            nextEpisode.title.takeIf { it.isNotBlank() },
+                        ).joinToString(" \u00b7 ").ifBlank { "Next episode" }
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        playError?.let { message ->
+                            Text(
+                                message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFFF8A80),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(
+                                onClick = onPlayNext,
+                                enabled = !starting,
+                                modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                            ) {
+                                if (starting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Starting\u2026")
+                                } else {
+                                    Text(if (playError != null) "Retry" else "Play Next")
+                                }
+                            }
+                            TextButton(
+                                onClick = onEpisodes,
+                                modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                            ) { Text("Episodes", color = Color.White.copy(alpha = 0.85f)) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

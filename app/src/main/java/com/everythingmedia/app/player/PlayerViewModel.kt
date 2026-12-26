@@ -8,6 +8,7 @@ import com.everythingmedia.app.data.local.db.WatchProgressDao
 import com.everythingmedia.app.data.preferences.OrientationMode
 import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.domain.model.Episode
+import com.everythingmedia.app.domain.model.SkipIntroConfig
 import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.source.SourceManager
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -63,6 +64,10 @@ class PlayerViewModel @Inject constructor(
     /** Persistent video orientation lock shared by every video and surviving restarts. */
     val videoOrientation: StateFlow<OrientationMode> = settingsRepository.videoOrientation
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), OrientationMode.AUTO)
+
+    /** Skip Intro toggle + fallback window, shared by the player and Settings. */
+    val skipIntroConfig: StateFlow<SkipIntroConfig> = settingsRepository.skipIntroConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SkipIntroConfig())
 
     // ---------------------------------------------------------------------------------------
     // Player ownership (survives activity recreation through the retained ViewModel)

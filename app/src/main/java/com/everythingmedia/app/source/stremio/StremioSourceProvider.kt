@@ -332,6 +332,9 @@ class StremioSourceProvider(
                     thumbnail = v.thumbnail,
                     released = v.released,
                     runtime = v.runtime,
+                    introStartMs = v.introStartMs,
+                    introEndMs = v.introEndMs,
+                    outroStartMs = v.outroStartMs,
                 )
             } ?: emptyList(),
             cast = cast ?: emptyList(),
