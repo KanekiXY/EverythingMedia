@@ -79,6 +79,7 @@ import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.player.PlayerPayload
 import com.everythingmedia.app.player.PlayerPayloadCodec
 import com.everythingmedia.app.player.PlayerSubtitle
+import com.everythingmedia.app.source.StreamResolution
 import com.everythingmedia.app.ui.theme.Obsidian
 import com.everythingmedia.app.ui.theme.SurfaceDark
 import com.everythingmedia.app.ui.theme.TextPrimary
@@ -103,6 +104,7 @@ fun DetailScreen(
     val isStreamsLoading by viewModel.isStreamsLoading.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val selectedEpisode by viewModel.selectedEpisode.collectAsStateWithLifecycle()
+    val streamDiagnostics by viewModel.streamDiagnostics.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
 
     val m = meta
@@ -117,6 +119,7 @@ fun DetailScreen(
                 requestType = type,
                 mediaId = id,
                 streams = streams,
+                diagnostics = streamDiagnostics,
                 onRetry = { viewModel.load(type, id, providerId, episodeId) },
                 onPlay = { stream ->
                     val streamUrl = stream.url ?: return@StreamsOnlyDetail
@@ -331,6 +334,7 @@ fun DetailScreen(
     if (showStreamSheet) {
         StreamPickerSheet(
             streams = streams,
+            diagnostics = streamDiagnostics,
             onDismiss = { showStreamSheet = false },
             onPlay = { stream ->
                 val streamUrl = stream.url ?: return@StreamPickerSheet
@@ -358,6 +362,7 @@ private fun StreamsOnlyDetail(
     requestType: String,
     mediaId: String,
     streams: List<StreamLink>,
+    diagnostics: StreamResolution.FetchDiagnostics? = null,
     onRetry: () -> Unit,
     onPlay: (StreamLink) -> Unit,
     onDownload: (StreamLink) -> Unit,
@@ -397,6 +402,7 @@ private fun StreamsOnlyDetail(
     if (showStreamSheet) {
         StreamPickerSheet(
             streams = streams,
+            diagnostics = diagnostics,
             onDismiss = { showStreamSheet = false },
             onPlay = { stream ->
                 showStreamSheet = false

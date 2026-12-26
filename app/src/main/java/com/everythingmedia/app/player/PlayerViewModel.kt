@@ -22,6 +22,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -141,6 +142,33 @@ class PlayerViewModel @Inject constructor(
     private val qualityInFlight = mutableMapOf<String, kotlinx.coroutines.Deferred<Result<List<StreamQualityOption>>>>()
     private val qualityMutex = Mutex()
 
+    /**
+     * Bumped whenever the installed provider set changes. Episode/quality caches are keyed with
+     * this generation so a merged result cached before another addon was installed can never be
+     * served afterwards (and one provider's cached entries never stand in for another's).
+     */
+    @Volatile
+    private var providerGeneration = 0
+
+    init {
+        viewModelScope.launch {
+            var lastSignature: String? = null
+            sourceManager.providers.collect { providers ->
+                val signature = providers.map { it.id }.sorted().joinToString(",")
+                if (lastSignature != null && signature != lastSignature) {
+                    providerGeneration++
+                    episodesCache.clear()
+                    qualityMutex.withLock { qualityCache.clear() }
+                    Timber.d(
+                        "Player provider set changed generation=%d; invalidated episode/quality caches",
+                        providerGeneration,
+                    )
+                }
+                lastSignature = signature
+            }
+        }
+    }
+
     fun setVideoOrientation(mode: OrientationMode) {
         viewModelScope.launch {
             try {
@@ -177,7 +205,7 @@ class PlayerViewModel @Inject constructor(
         val type = rawType?.takeIf { it.isNotBlank() }
             ?: mediaType?.takeIf { it.isNotBlank() }
             ?: "series"
-        val cacheKey = "$type|$mediaId"
+        val cacheKey = "$providerGeneration|$type|$mediaId"
         episodesCache[cacheKey]?.let { return Result.success(it) }
         return try {
             val enabled = sourceManager.getEnabled()
@@ -293,7 +321,7 @@ class PlayerViewModel @Inject constructor(
         val type = rawType?.takeIf { it.isNotBlank() }
             ?: mediaType?.takeIf { it.isNotBlank() }
             ?: "series"
-        val cacheKey = "${providerId.orEmpty()}|$type|$mediaId|${episode.id}"
+        val cacheKey = "$providerGeneration|${providerId.orEmpty()}|$type|$mediaId|${episode.id}"
         val deferred = qualityMutex.withLock {
             qualityCache[cacheKey]?.let { return Result.success(it) }
             qualityInFlight[cacheKey] ?: viewModelScope.async(Dispatchers.IO) {
@@ -348,31 +376,27 @@ class PlayerViewModel @Inject constructor(
         if (providers.isEmpty()) {
             return Result.failure(IllegalStateException("No stream sources are enabled"))
         }
-        val rawTotal = java.util.concurrent.atomic.AtomicInteger()
-        val timeoutTotal = java.util.concurrent.atomic.AtomicInteger()
-        val errorTotal = java.util.concurrent.atomic.AtomicInteger()
-        val streams = StreamResolution.fetchAll(
+        val outcome = StreamResolution.fetchAll(
             providers = providers,
             type = type,
             id = videoId,
             perAddonTimeoutMs = STREAM_TIMEOUT_MS,
             fetch = { provider, t, v -> sourceManager.getStreams(provider, t, v) },
             onAddonResult = { r ->
-                rawTotal.addAndGet(r.raw)
-                if (r.timedOut) timeoutTotal.incrementAndGet()
-                if (r.error != null) errorTotal.incrementAndGet()
                 Timber.d(
                     "Player stream addon done addon=%s id=%s raw=%d kept=%d timeout=%s error=%s",
                     r.addonName, r.addonId, r.raw, r.kept, r.timedOut, r.error,
                 )
             },
         )
+        val diagnostics = outcome.diagnostics
         Timber.d(
-            "Player streams done type=%s mediaId=%s videoId=%s addons=%d raw=%d dedup=%d timeouts=%d errors=%d",
-            type, mediaId, videoId, providers.size, rawTotal.get(), streams.size,
-            timeoutTotal.get(), errorTotal.get(),
+            "Player streams done type=%s mediaId=%s videoId=%s addons=%d responded=%d empty=%d raw=%d dedup=%d timeouts=%d errors=%d",
+            type, mediaId, videoId, diagnostics.providersQueried, diagnostics.responded,
+            diagnostics.empty, diagnostics.rawTotal, outcome.streams.size,
+            diagnostics.timedOut, diagnostics.failed,
         )
-        val options = StreamQualityOptions.build(streams)
+        val options = StreamQualityOptions.build(outcome.streams)
         return if (options.isEmpty()) {
             Result.failure(IllegalStateException("No playable sources found for this episode"))
         } else {

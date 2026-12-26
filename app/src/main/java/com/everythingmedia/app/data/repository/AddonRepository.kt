@@ -7,6 +7,7 @@ import com.everythingmedia.app.domain.model.AddonPreset
 import com.everythingmedia.app.domain.model.AddonStatus
 import com.everythingmedia.app.domain.model.StremioManifest
 import com.everythingmedia.app.data.preferences.SettingsRepository
+import com.everythingmedia.app.di.AddonClient
 import com.everythingmedia.app.source.SourceManager
 import com.everythingmedia.app.source.stremio.StremioSourceProvider
 import com.everythingmedia.app.util.await
@@ -39,7 +40,7 @@ class AddonRepository @Inject constructor(
     private val catalogCacheDao: CatalogCacheDao,
     private val sourceManager: SourceManager,
     @Suppress("unused") private val client: HttpClient,
-    private val okHttpClient: OkHttpClient,
+    @AddonClient private val okHttpClient: OkHttpClient,
     private val json: Json,
     private val settingsRepository: SettingsRepository,
 ) {

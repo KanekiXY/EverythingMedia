@@ -15,7 +15,18 @@ import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import javax.inject.Qualifier
 import javax.inject.Singleton
+
+/**
+ * Addon traffic (manifest fetch + Ktor addon requests) uses this client: it deliberately has no
+ * disk cache and no cross-request response reuse, so a cached response from one addon can never
+ * be served to a different addon whose URL happens to match, and provider response state is
+ * never shared. Media/image downloads keep the regular cached client.
+ */
+@Qualifier
+@Retention(AnnotationRetention.BINARY)
+annotation class AddonClient
 
 @Module
 @InstallIn(SingletonComponent::class)
@@ -30,6 +41,7 @@ object AppModule {
         encodeDefaults = true
     }
 
+    /** Cached client for media/images/subtitles (Coil, downloads, OpenSubtitles). */
     @Provides
     @Singleton
     fun provideOkHttpClient(@ApplicationContext context: Context): OkHttpClient {
@@ -38,8 +50,6 @@ object AppModule {
         return OkHttpClient.Builder()
             .cache(cache)
             .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
-            // Metadata/stream/catalog fan-out hits the same addon host concurrently; raise the
-            // per-host cap above OkHttp's default of 5 so parallel providers are not serialized.
             .dispatcher(
                 okhttp3.Dispatcher().apply {
                     maxRequests = 64
@@ -67,9 +77,47 @@ object AppModule {
             .build()
     }
 
+    /**
+     * Uncached client dedicated to addon transport. Metadata/stream/catalog fan-out hits the
+     * same addon host concurrently, so the per-host cap is raised above OkHttp's default.
+     */
     @Provides
     @Singleton
-    fun provideHttpClient(json: Json, okHttpClient: OkHttpClient): HttpClient =
+    @AddonClient
+    fun provideAddonOkHttpClient(): OkHttpClient =
+        OkHttpClient.Builder()
+            // No shared response cache: provider responses must never leak across addons.
+            .cache(null)
+            .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .dispatcher(
+                okhttp3.Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 16
+                }
+            )
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (request.header("User-Agent") != null) {
+                    chain.proceed(request)
+                } else {
+                    chain.proceed(
+                        request.newBuilder()
+                            .header("User-Agent", "EverythingMedia/1.0 (Android)")
+                            .build()
+                    )
+                }
+            }
+            .build()
+
+    @Provides
+    @Singleton
+    fun provideHttpClient(json: Json, @AddonClient okHttpClient: OkHttpClient): HttpClient =
         HttpClient(OkHttp) {
             expectSuccess = false
             engine { preconfigured = okHttpClient }

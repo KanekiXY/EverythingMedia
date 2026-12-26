@@ -21,10 +21,19 @@ class SourceManager @Inject constructor() {
     val providers: StateFlow<List<SourceProvider>> = _providers.asStateFlow()
 
     fun setProviders(list: List<SourceProvider>) {
-        _providers.value = list.sortedBy { it.priority }
+        // Two providers must never share an instance id: partitions, caches, and stream UIDs
+        // all key on it. Duplicate configs of the same addon have distinct ids (base URLs).
+        val distinct = list.distinctBy { it.id.ifBlank { it.name } }
+        if (distinct.size != list.size) {
+            Timber.w(
+                "SourceManager dropped duplicate provider instance ids dropped=%s",
+                list.groupBy { it.id }.filterValues { it.size > 1 }.keys,
+            )
+        }
+        _providers.value = distinct.sortedBy { it.priority }
         Timber.d(
             "SourceManager providers set count=%d providers=%s",
-            list.size, list.joinToString(",") { "${it.name}(${it.id})${if (it.isAdult) "[adult]" else ""}" },
+            distinct.size, distinct.joinToString(",") { "${it.name}(${it.id})${if (it.isAdult) "[adult]" else ""}" },
         )
     }
 

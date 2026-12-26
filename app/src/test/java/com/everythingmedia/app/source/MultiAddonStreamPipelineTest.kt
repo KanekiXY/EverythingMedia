@@ -22,9 +22,10 @@ import java.io.IOException
 import java.util.Collections
 
 /**
- * Multi-addon stream resolution: isolated per-addon fetching, composite-identity dedup that
- * never collapses cross-addon variants, deterministic ordering, strict id-prefix resource
- * matching, provenance attachment, and stale-request guarding.
+ * Multi-addon stream resolution: zero-clash provider discovery/routing, isolated per-provider
+ * fetching, scoped non-destructive dedup, per-provider partitioning, deterministic ordering,
+ * strict id-prefix resource matching, provenance attachment, diagnostics, and stale-request
+ * guarding.
  */
 class MultiAddonStreamPipelineTest {
 
@@ -65,6 +66,7 @@ class MultiAddonStreamPipelineTest {
         name: String = "Stream",
         providerId: String = "",
         providerName: String = "",
+        providerPriority: Int = 0,
         headers: Map<String, String> = emptyMap(),
         quality: String? = null,
         seeders: Int? = null,
@@ -76,6 +78,7 @@ class MultiAddonStreamPipelineTest {
         infoHash = infoHash,
         providerId = providerId,
         providerName = providerName,
+        providerPriority = providerPriority,
         headers = headers,
         quality = quality,
         seeders = seeders,
@@ -92,7 +95,8 @@ class MultiAddonStreamPipelineTest {
                     providerId = "addon-a",
                     headers = mapOf("Referer" to "a.example"),
                 ),
-                // Same-addon duplicate of the same URL; must collapse keeping the richer one.
+                // Same-provider duplicate of the same URL with identical headers; must collapse
+                // keeping the richer one.
                 link(
                     url = "https://cdn.example/movie.mp4",
                     name = "1080p (seeded)",
@@ -115,7 +119,7 @@ class MultiAddonStreamPipelineTest {
             )
         }
 
-        val result = StreamResolution.fetchAll(
+        val outcome = StreamResolution.fetchAll(
             providers = listOf(addonA, addonB),
             type = "movie",
             id = "tt1",
@@ -124,13 +128,13 @@ class MultiAddonStreamPipelineTest {
         )
 
         // 4 unique sources: A(1080p deduped to one, 720p) + B(1080p proxy, 4K).
-        assertEquals(4, result.size)
-        val byAddon = result.groupBy { it.providerId }
+        assertEquals(4, outcome.streams.size)
+        val byAddon = outcome.streams.groupBy { it.providerId }
         assertEquals(2, byAddon["addon-a"]?.size)
         assertEquals(2, byAddon["addon-b"]?.size)
 
         // The shared URL exists as two selectable variants, each keeping its own headers.
-        val shared = result.filter { it.url == "https://cdn.example/movie.mp4" }
+        val shared = outcome.streams.filter { it.url == "https://cdn.example/movie.mp4" }
         assertEquals(2, shared.size)
         assertEquals(
             mapOf("Referer" to "a.example"),
@@ -140,8 +144,87 @@ class MultiAddonStreamPipelineTest {
             mapOf("Referer" to "b.example"),
             shared.first { it.providerId == "addon-b" }.headers,
         )
-        // Same-addon duplicate collapsed to the richer stream.
+        // Same-provider duplicate collapsed to the richer stream.
         assertEquals(5, shared.first { it.providerId == "addon-a" }.seeders)
+    }
+
+    @Test
+    fun same_provider_same_url_with_different_headers_kept_as_variants() = runBlocking {
+        val provider = FakeProvider(id = "torrentio", name = "Torrentio TB") {
+            listOf(
+                link(
+                    url = "https://debrid.example/stream.mp4",
+                    name = "Debrid cached",
+                    providerId = "torrentio",
+                    headers = mapOf("Authorization" to "Bearer token-a"),
+                ),
+                link(
+                    url = "https://debrid.example/stream.mp4",
+                    name = "Debrid uncached",
+                    providerId = "torrentio",
+                    headers = mapOf("Authorization" to "Bearer token-b"),
+                ),
+            )
+        }
+
+        val outcome = StreamResolution.fetchAll(
+            providers = listOf(provider),
+            type = "movie",
+            id = "tt1",
+            perAddonTimeoutMs = 2_000L,
+            fetch = { p, t, i -> p.getStreams(t, i) },
+        )
+
+        // Identical URL but different request headers: both variants must survive.
+        assertEquals(2, outcome.streams.size)
+        assertEquals(
+            setOf("Bearer token-a", "Bearer token-b"),
+            outcome.streams.map { it.headers.getValue("Authorization") }.toSet(),
+        )
+        // Distinct stable UIDs for selection/handoff.
+        assertEquals(2, outcome.streams.map { StreamResolution.streamUid(it) }.distinct().size)
+    }
+
+    @Test
+    fun cached_debrid_stream_never_hides_other_provider_streams() = runBlocking {
+        val debrid = FakeProvider(id = "torrentio", name = "Torrentio TB") {
+            listOf(
+                link(
+                    url = "https://debrid.example/v.mp4",
+                    name = "Cached",
+                    providerId = "torrentio",
+                ),
+            )
+        }
+        val scenefp = FakeProvider(id = "scenefp", name = "SceneFTP") {
+            listOf(
+                link(url = "ftp://scenefp.example/v.mp4", name = "FTP direct", providerId = "scenefp"),
+                link(
+                    url = "https://debrid.example/v.mp4",
+                    name = "SceneFTP mirror",
+                    providerId = "scenefp",
+                ),
+            )
+        }
+
+        val outcome = StreamResolution.fetchAll(
+            providers = listOf(debrid, scenefp),
+            type = "movie",
+            id = "tt1",
+            perAddonTimeoutMs = 2_000L,
+            fetch = { p, t, i -> p.getStreams(t, i) },
+        )
+
+        assertEquals(3, outcome.streams.size)
+        assertEquals(
+            setOf("torrentio", "scenefp"),
+            outcome.streams.map { it.providerId }.toSet(),
+        )
+        // The shared URL is present from both providers.
+        assertEquals(
+            2,
+            outcome.streams.count { it.url == "https://debrid.example/v.mp4" },
+        )
     }
 
     @Test
@@ -155,7 +238,7 @@ class MultiAddonStreamPipelineTest {
         }
         val addonResults = Collections.synchronizedList(mutableListOf<StreamResolution.AddonFetchResult>())
 
-        val result = StreamResolution.fetchAll(
+        val outcome = StreamResolution.fetchAll(
             providers = listOf(slow, fast),
             type = "movie",
             id = "tt1",
@@ -164,8 +247,8 @@ class MultiAddonStreamPipelineTest {
             onAddonResult = { addonResults.add(it) },
         )
 
-        assertEquals(1, result.size)
-        assertEquals("https://fast.example/v.mp4", result.single().url)
+        assertEquals(1, outcome.streams.size)
+        assertEquals("https://fast.example/v.mp4", outcome.streams.single().url)
         assertTrue(addonResults.first { it.addonId == "slow" }.timedOut)
         val fastResult = addonResults.first { it.addonId == "fast" }
         assertFalse(fastResult.timedOut)
@@ -182,7 +265,7 @@ class MultiAddonStreamPipelineTest {
         }
         val addonResults = Collections.synchronizedList(mutableListOf<StreamResolution.AddonFetchResult>())
 
-        val result = StreamResolution.fetchAll(
+        val outcome = StreamResolution.fetchAll(
             providers = listOf(broken, ok),
             type = "movie",
             id = "tt1",
@@ -191,9 +274,47 @@ class MultiAddonStreamPipelineTest {
             onAddonResult = { addonResults.add(it) },
         )
 
-        assertEquals(1, result.size)
-        assertEquals("https://ok.example/v.mp4", result.single().url)
+        assertEquals(1, outcome.streams.size)
+        assertEquals("https://ok.example/v.mp4", outcome.streams.single().url)
         assertEquals("boom", addonResults.first { it.addonId == "broken" }.error)
+    }
+
+    @Test
+    fun partial_provider_failures_report_diagnostics_and_keep_responded_streams() = runBlocking {
+        val slow = FakeProvider(id = "slow", name = "Slow Addon") {
+            delay(300)
+            listOf(link(url = "https://slow.example/v.mp4", providerId = "slow"))
+        }
+        val broken = FakeProvider(id = "broken", name = "Broken Addon") {
+            throw IOException("boom")
+        }
+        val emptyProvider = FakeProvider(id = "empty", name = "Empty Addon") {
+            emptyList()
+        }
+        val ok = FakeProvider(id = "ok", name = "Working Addon") {
+            listOf(
+                link(url = "https://ok.example/a.mp4", name = "A", providerId = "ok"),
+                link(url = "https://ok.example/b.mp4", name = "B", providerId = "ok"),
+            )
+        }
+
+        val outcome = StreamResolution.fetchAll(
+            providers = listOf(slow, broken, emptyProvider, ok),
+            type = "movie",
+            id = "tt1",
+            perAddonTimeoutMs = 50L,
+            fetch = { provider, type, id -> provider.getStreams(type, id) },
+        )
+
+        assertEquals(2, outcome.streams.size)
+        assertEquals(listOf("ok", "ok"), outcome.streams.map { it.providerId })
+        val diagnostics = outcome.diagnostics
+        assertEquals(4, diagnostics.providersQueried)
+        assertEquals(1, diagnostics.responded)
+        assertEquals(1, diagnostics.empty)
+        assertEquals(1, diagnostics.timedOut)
+        assertEquals(1, diagnostics.failed)
+        assertEquals(2, diagnostics.dedupTotal)
     }
 
     @Test
@@ -242,7 +363,104 @@ class MultiAddonStreamPipelineTest {
             onPublish = { publishes++ },
         )
         assertEquals(1, publishes)
-        assertEquals("https://fresh.example/v.mp4", active.single().url)
+        assertEquals("https://fresh.example/v.mp4", active.streams.single().url)
+    }
+
+    @Test
+    fun torrentio_tb_and_scenefp_for_same_tt_id_both_contribute_streams() = runBlocking {
+        val torrentio = FakeProvider(
+            id = "https://torrentio.strem.fun",
+            name = "Torrentio TB",
+            priority = 0,
+            resources = setOf("stream"),
+            prefixes = listOf("tt"),
+        ) {
+            listOf(
+                link(url = "https://debrid.example/1080.mp4", name = "1080p", providerId = "https://torrentio.strem.fun"),
+                link(url = "https://debrid.example/4k.mp4", name = "4K", providerId = "https://torrentio.strem.fun"),
+            )
+        }
+        val scenefp = FakeProvider(
+            id = "https://scenefp.example",
+            name = "SceneFTP",
+            priority = 1,
+            resources = setOf("stream"),
+            prefixes = null, // unrestricted: null idPrefixes must never act as a blocklist
+        ) {
+            listOf(
+                link(url = "ftp://scenefp.example/1080.mkv", name = "FTP 1080p", providerId = "https://scenefp.example"),
+            )
+        }
+        val manager = SourceManager().apply { setProviders(listOf(torrentio, scenefp)) }
+
+        // Both providers are eligible for the same tt id.
+        val providers = manager.getProvidersFor("stream", "movie", "tt123", "")
+        assertEquals(setOf("https://torrentio.strem.fun", "https://scenefp.example"), providers.map { it.id }.toSet())
+
+        val outcome = StreamResolution.fetchAll(
+            providers = providers,
+            type = "movie",
+            id = "tt123",
+            perAddonTimeoutMs = 2_000L,
+            fetch = { provider, type, id -> manager.getStreams(provider, type, id) },
+        )
+
+        assertEquals(3, outcome.streams.size)
+        assertEquals(
+            setOf("https://torrentio.strem.fun", "https://scenefp.example"),
+            outcome.streams.map { it.providerId }.toSet(),
+        )
+        assertEquals(2, outcome.diagnostics.responded)
+        assertEquals(
+            listOf("Torrentio TB (2)", "SceneFTP (1)"),
+            StreamResolution.groupProviders(outcome.streams).map { "${it.label} (${it.count})" },
+        )
+    }
+
+    @Test
+    fun duplicate_variant_configs_of_same_addon_kept_separately() = runBlocking {
+        val configA = FakeProvider(
+            id = "https://torrentio.strem.fun/a1b2c3/manifest.json",
+            name = "Torrentio TB",
+        ) {
+            listOf(
+                link(
+                    url = "https://debrid.example/v.mp4",
+                    name = "Config A",
+                    providerId = "https://torrentio.strem.fun/a1b2c3/manifest.json",
+                    headers = mapOf("Authorization" to "Bearer config-a"),
+                ),
+            )
+        }
+        val configB = FakeProvider(
+            id = "https://torrentio.strem.fun/d4e5f6/manifest.json",
+            name = "Torrentio TB",
+        ) {
+            listOf(
+                link(
+                    url = "https://debrid.example/v.mp4",
+                    name = "Config B",
+                    providerId = "https://torrentio.strem.fun/d4e5f6/manifest.json",
+                    headers = mapOf("Authorization" to "Bearer config-b"),
+                ),
+            )
+        }
+
+        val outcome = StreamResolution.fetchAll(
+            providers = listOf(configA, configB),
+            type = "movie",
+            id = "tt1",
+            perAddonTimeoutMs = 2_000L,
+            fetch = { p, t, i -> p.getStreams(t, i) },
+        )
+
+        // Two configs of the same addon family, same URL: both variants must remain selectable.
+        assertEquals(2, outcome.streams.size)
+        assertEquals(
+            setOf("Bearer config-a", "Bearer config-b"),
+            outcome.streams.map { it.headers.getValue("Authorization") }.toSet(),
+        )
+        assertEquals(2, outcome.streams.map { StreamResolution.streamUid(it) }.distinct().size)
     }
 
     @Test
@@ -330,10 +548,17 @@ class MultiAddonStreamPipelineTest {
     }
 
     @Test
-    fun quality_options_keep_per_addon_variants_inside_the_same_bucket() {
+    fun quality_options_list_every_stream_without_silent_best_stream_collapse() {
         val a1080 = link(
             url = "https://a.example/1080.mp4",
             name = "A 1080p",
+            quality = "1080p",
+            providerId = "a",
+            providerName = "Addon A",
+        )
+        val a1080Alt = link(
+            url = "https://a.example/1080-alt.mp4",
+            name = "A 1080p alt",
             quality = "1080p",
             providerId = "a",
             providerName = "Addon A",
@@ -346,13 +571,41 @@ class MultiAddonStreamPipelineTest {
             providerName = "Addon B",
         )
 
-        val options = StreamQualityOptions.build(listOf(b1080, a1080))
+        val options = StreamQualityOptions.build(listOf(b1080, a1080Alt, a1080))
 
-        assertEquals(3, options.size)
+        // Auto + one row per unique stream: nothing is collapsed behind a single "best".
+        assertEquals(4, options.size)
         assertTrue(options.first().isAuto)
-        val variants = options.drop(1)
-        assertEquals(setOf("a", "b"), variants.map { it.stream.providerId }.toSet())
-        assertEquals(listOf("Addon A", "Addon B"), variants.map { it.stream.providerName })
-        assertEquals(2, variants.map { it.key }.distinct().size)
+        val rows = options.drop(1)
+        assertEquals(setOf("a", "b"), rows.map { it.stream.providerId }.toSet())
+        assertEquals(3, rows.size)
+        assertEquals(3, rows.map { it.key }.distinct().size)
+    }
+
+    @Test
+    fun filter_chips_switch_without_losing_streams() {
+        val streams = listOf(
+            link(url = "https://torrentio.example/1.mp4", name = "T1", providerId = "torrentio", providerName = "Torrentio TB", providerPriority = 0),
+            link(url = "https://torrentio.example/2.mp4", name = "T2", providerId = "torrentio", providerName = "Torrentio TB", providerPriority = 0),
+            link(url = "https://scenefp.example/1.mp4", name = "S1", providerId = "scenefp", providerName = "SceneFTP", providerPriority = 1),
+        )
+
+        val chips = StreamResolution.groupProviders(streams)
+        assertEquals(listOf("torrentio", "scenefp"), chips.map { it.key })
+        assertEquals(listOf(2, 1), chips.map { it.count })
+
+        // "All" never drops a provider.
+        assertEquals(3, StreamResolution.filterByProvider(streams, null).size)
+        // Switching to a provider chip keeps only that provider, without mutating the list.
+        assertEquals(
+            listOf("torrentio", "torrentio"),
+            StreamResolution.filterByProvider(streams, "torrentio").map { it.providerId },
+        )
+        assertEquals(
+            listOf("scenefp"),
+            StreamResolution.filterByProvider(streams, "scenefp").map { it.providerId },
+        )
+        // The underlying list is untouched by any chip switch.
+        assertEquals(3, streams.size)
     }
 }

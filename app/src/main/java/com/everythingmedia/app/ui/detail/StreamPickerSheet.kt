@@ -60,29 +60,24 @@ fun StreamPickerSheet(
     onDismiss: () -> Unit,
     onPlay: (StreamLink) -> Unit,
     onDownload: (StreamLink) -> Unit,
+    diagnostics: StreamResolution.FetchDiagnostics? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedQuality by remember { mutableStateOf<StreamQualityCategory?>(null) }
     var sort by remember { mutableStateOf(StreamSort.BEST_QUALITY) }
 
-    // Addon grouping: ordered by the deterministic stream sort (addon priority/name), each chip
-    // carries a count badge. The selection falls back to "All" when its addon disappears.
-    val sortedDefault = remember(streams) { StreamQualityParser.sort(streams, StreamSort.BEST_QUALITY) }
-    val addons = remember(sortedDefault) {
-        sortedDefault
-            .groupBy { it.providerId.ifBlank { it.providerName } }
-            .map { (addonKey, list) ->
-                val first = list.first()
-                Triple(addonKey, first.providerName.ifBlank { "Addon" }, list.size)
-            }
+    // Provider grouping: ordered by the deterministic stream sort (addon priority/name), each
+    // chip carries a count badge. The selection falls back to "All" when its provider disappears.
+    val providerChips = remember(streams) { StreamResolution.groupProviders(streams) }
+    var selectedProviderKey by remember { mutableStateOf<String?>(null) }
+    val effectiveProviderKey = selectedProviderKey?.takeIf { key ->
+        providerChips.any { it.key == key }
     }
-    var selectedAddonKey by remember { mutableStateOf<String?>(null) }
-    val effectiveAddonKey = selectedAddonKey?.takeIf { key -> addons.any { it.first == key } }
 
-    val addonFiltered = streams.filter { s ->
-        effectiveAddonKey == null || (s.providerId.ifBlank { s.providerName }) == effectiveAddonKey
+    val providerFiltered = remember(streams, effectiveProviderKey) {
+        StreamResolution.filterByProvider(streams, effectiveProviderKey)
     }
-    val filtered = addonFiltered.filter { s ->
+    val filtered = providerFiltered.filter { s ->
         selectedQuality == null || StreamQualityParser.parse(s) == selectedQuality
     }
     val sorted = StreamQualityParser.sort(filtered, sort)
@@ -94,24 +89,33 @@ fun StreamPickerSheet(
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pick Stream", style = MaterialTheme.typography.titleLarge, color = TextPrimary, fontWeight = FontWeight.Bold)
-            Text("${streams.size} streams from ${addons.size} addon${if (addons.size == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Text("${streams.size} streams from ${providerChips.size} provider${if (providerChips.size == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            diagnostics?.let { d ->
+                Text(
+                    "${d.responded}/${d.providersQueried} responded \u00b7 ${d.empty} empty \u00b7 " +
+                        "${d.timedOut} timed out \u00b7 ${d.failed} failed \u00b7 " +
+                        "${d.rawTotal} raw \u00b7 ${d.dedupTotal} kept",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                )
+            }
 
             LazyColumn {
                 item {
                     androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
                             FilterChip(
-                                selected = effectiveAddonKey == null,
-                                onClick = { selectedAddonKey = null },
-                                label = { Text("All addons (${streams.size})", maxLines = 1) },
+                                selected = effectiveProviderKey == null,
+                                onClick = { selectedProviderKey = null },
+                                label = { Text("All (${streams.size})", maxLines = 1) },
                             )
                         }
-                        addons.forEach { (addonKey, addonName, count) ->
+                        providerChips.forEach { chip ->
                             item {
                                 FilterChip(
-                                    selected = effectiveAddonKey == addonKey,
-                                    onClick = { selectedAddonKey = if (effectiveAddonKey == addonKey) null else addonKey },
-                                    label = { Text("$addonName ($count)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    selected = effectiveProviderKey == chip.key,
+                                    onClick = { selectedProviderKey = if (effectiveProviderKey == chip.key) null else chip.key },
+                                    label = { Text("${chip.label} (${chip.count})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 )
                             }
                         }
@@ -124,11 +128,11 @@ fun StreamPickerSheet(
                             FilterChip(
                                 selected = selectedQuality == null,
                                 onClick = { selectedQuality = null },
-                                label = { Text("All (${addonFiltered.size})", maxLines = 1) },
+                                label = { Text("All (${providerFiltered.size})", maxLines = 1) },
                             )
                         }
                         StreamQualityCategory.values().forEach { cat ->
-                            val count = addonFiltered.count { StreamQualityParser.parse(it) == cat }
+                            val count = providerFiltered.count { StreamQualityParser.parse(it) == cat }
                             item {
                                 FilterChip(
                                     selected = selectedQuality == cat,

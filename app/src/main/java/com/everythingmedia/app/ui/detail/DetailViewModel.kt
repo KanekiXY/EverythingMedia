@@ -54,6 +54,10 @@ class DetailViewModel @Inject constructor(
     private val _streams = MutableStateFlow<List<StreamLink>>(emptyList())
     val streams: StateFlow<List<StreamLink>> = _streams.asStateFlow()
 
+    /** Per-request stream fetch diagnostics for the picker footer (debug visibility). */
+    private val _streamDiagnostics = MutableStateFlow<StreamResolution.FetchDiagnostics?>(null)
+    val streamDiagnostics: StateFlow<StreamResolution.FetchDiagnostics?> = _streamDiagnostics.asStateFlow()
+
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
@@ -90,6 +94,7 @@ class DetailViewModel @Inject constructor(
             _isLoading.value = true
             _error.value = null
             _streams.value = emptyList()
+            _streamDiagnostics.value = null
             _meta.value = null
             _selectedEpisode.value = null
             try {
@@ -233,6 +238,7 @@ class DetailViewModel @Inject constructor(
         // Anime/TV can expose episode metadata too, so always prefer the selected video id.
         val streamId = episode?.id?.takeIf { it.isNotBlank() } ?: currentId
         _streams.value = emptyList()
+        _streamDiagnostics.value = null
         _isStreamsLoading.value = true
         streamsJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -271,7 +277,7 @@ class DetailViewModel @Inject constructor(
                 val rawTotal = java.util.concurrent.atomic.AtomicInteger()
                 val timeoutTotal = java.util.concurrent.atomic.AtomicInteger()
                 val errorTotal = java.util.concurrent.atomic.AtomicInteger()
-                val result = StreamResolution.fetchAll(
+                val outcome = StreamResolution.fetchAll(
                     providers = providers,
                     type = currentType,
                     id = streamId,
@@ -294,15 +300,18 @@ class DetailViewModel @Inject constructor(
                     },
                 )
                 if (requestId != streamsRequestId) return@launch
+                val result = outcome.streams
+                val diagnostics = outcome.diagnostics
+                _streamDiagnostics.value = diagnostics
                 if (result.isNotEmpty()) {
                     streamCache[cacheKey] = result
                 }
                 _streams.value = result
                 _isStreamsLoading.value = false
                 Timber.d(
-                    "Detail streams done type=%s mediaId=%s addons=%d raw=%d dedup=%d timeouts=%d errors=%d",
-                    currentType, streamId, providers.size, rawTotal.get(), result.size,
-                    timeoutTotal.get(), errorTotal.get(),
+                    "Detail streams done type=%s mediaId=%s addons=%d responded=%d empty=%d raw=%d dedup=%d timeouts=%d errors=%d",
+                    currentType, streamId, diagnostics.providersQueried, diagnostics.responded,
+                    diagnostics.empty, rawTotal.get(), result.size, timeoutTotal.get(), errorTotal.get(),
                 )
             } catch (e: CancellationException) {
                 throw e
