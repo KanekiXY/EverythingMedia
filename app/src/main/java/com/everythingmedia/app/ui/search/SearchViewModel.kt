@@ -6,30 +6,27 @@ import com.everythingmedia.app.data.connectivity.NetworkMonitor
 import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.domain.model.MediaItem
 import com.everythingmedia.app.domain.model.MediaType
-import com.everythingmedia.app.domain.model.SearchResultPolicy
 import com.everythingmedia.app.source.ProviderAccessPolicy
+import com.everythingmedia.app.source.SearchAggregator
 import com.everythingmedia.app.source.SourceManager
 import com.everythingmedia.app.source.StreamResolution
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 
 @HiltViewModel
@@ -65,6 +62,24 @@ class SearchViewModel @Inject constructor(
 
     private val _totalSources = MutableStateFlow(0)
     val totalSources: StateFlow<Int> = _totalSources.asStateFlow()
+
+    /** Full Search UI snapshot; results keep one entry per addon for the same title/id. */
+    val uiState: StateFlow<SearchUiState> = combine(
+        combine(_query, _typeFilter) { q, t -> q to t },
+        _results,
+        _isSearching,
+        _completedSources,
+        _totalSources,
+    ) { (q, t), results, searching, completed, total ->
+        SearchUiState(
+            query = q,
+            typeFilter = t,
+            results = results,
+            isSearching = searching,
+            completedSources = completed,
+            totalSources = total,
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SearchUiState())
 
     private val cacheLock = Any()
     private val cache = LinkedHashMap<String, Pair<Long, List<MediaItem>>>()
@@ -204,68 +219,28 @@ class SearchViewModel @Inject constructor(
             return
         }
 
-        val dedup = LinkedHashMap<String, MediaItem>()
-        val mutex = Mutex()
-        var rawTotal = 0
-        var adultTotal = 0
+        val rawTotal = AtomicInteger(0)
+        val adultTotal = AtomicInteger(0)
         try {
-            supervisorScope {
-                providers.forEach { provider ->
-                    launch(Dispatchers.IO) {
-                        val items = try {
-                            val result = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
-                                provider.search(trimmed, typeRequest)
-                            }
-                            if (result == null) {
-                                Timber.w(
-                                    "Search provider timeout addon=%s id=%s query=\"%s\" type=%s timeoutMs=%d",
-                                    provider.name, provider.id, trimmed, typeRequest, PROVIDER_TIMEOUT_MS,
-                                )
-                                emptyList()
-                            } else {
-                                result
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Timber.w(
-                                e,
-                                "Search provider failed addon=%s id=%s query=\"%s\" type=%s reason=%s",
-                                provider.name, provider.id, trimmed, typeRequest, e.message,
-                            )
-                            emptyList()
-                        }
-                        if (generation != searchGeneration) return@launch
-                        val providerAdult = items.count { it.isAdultContent }
-                        val (snapshot, postFilterCount) = mutex.withLock {
-                            rawTotal += items.size
-                            adultTotal += providerAdult
-                            val accepted = items.count { SearchResultPolicy.matchesAdult(it, showAdult) }
-                            items.forEach { item ->
-                                if (SearchResultPolicy.matchesAdult(item, showAdult)) {
-                                    SearchResultPolicy.add(dedup, item)
-                                }
-                            }
-                            val filtered = SearchResultPolicy.filter(dedup.values, type, showAdult = showAdult)
-                            filtered to accepted
-                        }
-                        Timber.d(
-                            "Search provider done addon=%s id=%s query=\"%s\" type=%s raw=%d adult=%d accepted=%d merged=%d postFilter=%d",
-                            provider.name, provider.id, trimmed, typeRequest, items.size, providerAdult,
-                            postFilterCount, dedup.size, snapshot.size,
-                        )
-                        if (generation == searchGeneration) {
-                            _results.value = snapshot
-                            _completedSources.update { it + 1 }
-                        }
-                    }
+            val finalSnapshot = SearchAggregator.aggregate(
+                providers = providers,
+                query = trimmed,
+                type = typeRequest,
+                showAdult = showAdult,
+                timeoutMs = PROVIDER_TIMEOUT_MS,
+            ) { snapshot, stats ->
+                rawTotal.addAndGet(stats.raw)
+                adultTotal.addAndGet(stats.adult)
+                if (generation == searchGeneration) {
+                    _results.value = snapshot
+                    _completedSources.update { it + 1 }
                 }
             }
             if (generation == searchGeneration) {
-                val finalSnapshot = _results.value
                 Timber.d(
                     "Search finished query=\"%s\" type=%s showAdult=%s providers=%d raw=%d adult=%d postFilter=%d",
-                    trimmed, type, showAdult, providers.size, rawTotal, adultTotal, finalSnapshot.size,
+                    trimmed, type, showAdult, providers.size, rawTotal.get(), adultTotal.get(),
+                    finalSnapshot.size,
                 )
                 synchronized(cacheLock) {
                     cache[cacheKey] = System.currentTimeMillis() to finalSnapshot

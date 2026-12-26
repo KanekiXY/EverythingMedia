@@ -13,14 +13,21 @@ object SearchResultPolicy {
     fun sourceKey(item: MediaItem): String =
         item.providerId.ifBlank { item.providerName }.trim().lowercase()
 
+    /** Explicit addon identity for the merge key; never derived from title/name alone. */
+    fun addonKey(item: MediaItem): String =
+        item.providerId.trim().ifBlank { item.providerName.trim() }.lowercase()
+
+    /** Content category for the merge key (adult vs sfw). */
+    fun contentTypeKey(item: MediaItem): String = if (item.isAdultContent) "adult" else "sfw"
+
     /**
-     * Adult and SFW records that happen to share an id stay separate, while series/anime
-     * records from the same source merge into one multi-type item.
+     * Composite key `canonicalId + contentType + addonId`: two different addons returning
+     * the same title/id (for example Torrentio and SceneFTP) can never share a key, so one
+     * addon can never overwrite or hide the other. Records from the same addon and category
+     * still merge their type/genre hints into one multi-type item.
      */
-    fun dedupKey(item: MediaItem): String {
-        val category = if (item.isAdultContent) "adult" else "sfw"
-        return "${sourceKey(item)}|${canonicalId(item)}|$category"
-    }
+    fun dedupKey(item: MediaItem): String =
+        "${canonicalId(item)}|${contentTypeKey(item)}|${addonKey(item)}"
 
     fun matchesType(item: MediaItem, filter: MediaType?, strictNonAnimeSeries: Boolean = false): Boolean =
         MediaTypeNormalizer.matches(item.allTypes, filter, strictNonAnimeSeries)
