@@ -234,9 +234,17 @@ class SearchViewModel @Inject constructor(
                 if (generation == searchGeneration) {
                     _results.value = snapshot
                     _completedSources.update { it + 1 }
+                    Timber.d(
+                        "Search UI emit addonId=%s manifestUrl=%s raw=%d accepted=%d snapshot=%d completed=%d/%d",
+                        stats.addonId, stats.manifestUrl, stats.raw, stats.accepted, snapshot.size,
+                        _completedSources.value, providers.size,
+                    )
                 }
             }
             if (generation == searchGeneration) {
+                // Publish the exact final aggregate even if a callback snapshot was skipped or
+                // arrived out of order; both addons' results are always present here.
+                _results.value = finalSnapshot
                 Timber.d(
                     "Search finished query=\"%s\" type=%s showAdult=%s providers=%d raw=%d adult=%d postFilter=%d",
                     trimmed, type, showAdult, providers.size, rawTotal.get(), adultTotal.get(),

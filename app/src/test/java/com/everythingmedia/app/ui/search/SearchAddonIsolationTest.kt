@@ -14,6 +14,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import timber.log.Timber
+import java.util.Collections
 
 /**
  * Regression test: Torrentio must never overwrite or hide SceneFTP search results for the
@@ -78,12 +80,26 @@ class SearchAddonIsolationTest {
             ),
         )
 
-        val finalList = SearchAggregator.aggregate(
-            providers = listOf(torrentio, scenefp),
-            query = "dune",
-            type = null,
-            showAdult = true,
-        )
+        val emitted = Collections.synchronizedList(mutableListOf<List<MediaItem>>())
+        val logs = Collections.synchronizedList(mutableListOf<String>())
+        val tree = object : Timber.Tree() {
+            override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
+                logs += message
+            }
+        }
+        Timber.plant(tree)
+        val finalList = try {
+            SearchAggregator.aggregate(
+                providers = listOf(torrentio, scenefp),
+                query = "dune",
+                type = null,
+                showAdult = true,
+            ) { snapshot, _ ->
+                emitted += snapshot
+            }
+        } finally {
+            Timber.uproot(tree)
+        }
 
         assertEquals(2, finalList.size)
         assertEquals(
@@ -91,10 +107,38 @@ class SearchAddonIsolationTest {
             finalList.map { it.providerId }.toSet(),
         )
 
+        // The emitted snapshots must be monotonic and end with both addons. No provider
+        // callback (e.g. a late Torrentio emission) may overwrite SceneFTP's results.
+        assertTrue(emitted.isNotEmpty())
+        emitted.map { snapshot -> snapshot.map { it.providerId }.toSet() }
+            .zipWithNext()
+            .forEach { (earlier, later) ->
+                assertTrue("later emission dropped an addon: $earlier -> $later", later.containsAll(earlier))
+            }
+        assertEquals(2, emitted.last().size)
+        assertEquals(
+            setOf("https://torrentio.strem.fun", "https://scenefp.example"),
+            emitted.last().map { it.providerId }.toSet(),
+        )
+
+        // Exact raw item count per addonId/manifestUrl is logged for the search trace.
+        assertTrue(
+            logs.any {
+                it.contains("Search provider raw addonId=https://torrentio.strem.fun manifestUrl=$torrentioUrl") &&
+                    it.endsWith("raw=1")
+            },
+        )
+        assertTrue(
+            logs.any {
+                it.contains("Search provider raw addonId=https://scenefp.example manifestUrl=$scenefpUrl") &&
+                    it.endsWith("raw=1")
+            },
+        )
+
         val uiState = SearchUiState(
             query = "dune",
-            results = finalList,
-            completedSources = 2,
+            results = emitted.last(),
+            completedSources = emitted.size,
             totalSources = 2,
         )
         assertEquals(2, uiState.results.size)
@@ -125,6 +169,37 @@ class SearchAddonIsolationTest {
             ),
         )
 
+        val emitted = Collections.synchronizedList(mutableListOf<List<MediaItem>>())
+        val finalList = SearchAggregator.aggregate(
+            providers = listOf(torrentio, scenefp),
+            query = "dune",
+            type = null,
+            showAdult = true,
+        ) { snapshot, _ ->
+            emitted += snapshot
+        }
+
+        assertEquals(1, finalList.size)
+        assertEquals("SceneFTP", finalList.single().providerName)
+        assertEquals(listOf("SceneFTP"), emitted.last().map { it.providerName })
+        assertEquals(listOf("SceneFTP"), SearchUiState(results = emitted.last()).results.map { it.providerName })
+    }
+
+    @Test
+    fun blank_provider_provenance_is_stamped_per_addon_so_both_results_survive() = runBlocking {
+        val torrentio = FakeSearchProvider(
+            id = "https://torrentio.strem.fun",
+            name = "Torrentio TB",
+            transportUrl = "https://torrentio.strem.fun/manifest.json",
+            results = listOf(item("tt1160419", "Dune", providerId = "", providerName = "")),
+        )
+        val scenefp = FakeSearchProvider(
+            id = "https://scenefp.example",
+            name = "SceneFTP",
+            transportUrl = "https://scenefp.example/manifest.json",
+            results = listOf(item("tt1160419", "Dune", providerId = "", providerName = "")),
+        )
+
         val finalList = SearchAggregator.aggregate(
             providers = listOf(torrentio, scenefp),
             query = "dune",
@@ -132,8 +207,14 @@ class SearchAddonIsolationTest {
             showAdult = true,
         )
 
-        assertEquals(1, finalList.size)
-        assertEquals("SceneFTP", finalList.single().providerName)
-        assertEquals(listOf("SceneFTP"), SearchUiState(results = finalList).results.map { it.providerName })
+        assertEquals(2, finalList.size)
+        assertEquals(
+            setOf("https://torrentio.strem.fun", "https://scenefp.example"),
+            finalList.map { it.providerId }.toSet(),
+        )
+        assertEquals(
+            setOf("Torrentio TB", "SceneFTP"),
+            SearchUiState(results = finalList).results.map { it.providerName }.toSet(),
+        )
     }
 }

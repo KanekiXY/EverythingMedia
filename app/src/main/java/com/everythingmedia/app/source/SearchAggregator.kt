@@ -50,6 +50,10 @@ object SearchAggregator {
         val mutex = Mutex()
         supervisorScope {
             providers.forEach { provider ->
+                Timber.d(
+                    "Search dispatch addonId=%s manifestUrl=%s query=\"%s\" type=%s",
+                    provider.id, provider.transportUrl, query, type,
+                )
                 launch(Dispatchers.IO) {
                     val items = try {
                         val result = withTimeoutOrNull(timeoutMs) {
@@ -90,7 +94,7 @@ object SearchAggregator {
                         "Search provider raw addonId=%s manifestUrl=%s query=\"%s\" type=%s raw=%d",
                         provider.id, provider.transportUrl, query, type, owned.size,
                     )
-                    val (snapshot, stats) = mutex.withLock {
+                    mutex.withLock {
                         var accepted = 0
                         owned.forEach { item ->
                             if (SearchResultPolicy.matchesAdult(item, showAdult)) {
@@ -98,7 +102,7 @@ object SearchAggregator {
                                 SearchResultPolicy.add(dedup, item)
                             }
                         }
-                        val filtered = SearchResultPolicy.filter(dedup.values, filterType, showAdult = showAdult)
+                        val snapshot = SearchResultPolicy.filter(dedup.values, filterType, showAdult = showAdult)
                         val stats = AddonSearchResult(
                             addonId = provider.id,
                             addonName = provider.name,
@@ -107,22 +111,23 @@ object SearchAggregator {
                             adult = adult,
                             accepted = accepted,
                             merged = dedup.size,
-                            postFilter = filtered.size,
+                            postFilter = snapshot.size,
                         )
-                        filtered to stats
-                    }
-                    Timber.d(
-                        "Search provider done addonId=%s manifestUrl=%s query=\"%s\" type=%s raw=%d adult=%d accepted=%d merged=%d postFilter=%d",
-                        provider.id, provider.transportUrl, query, type, stats.raw, stats.adult,
-                        stats.accepted, stats.merged, stats.postFilter,
-                    )
-                    if (stats.raw == 0) {
                         Timber.d(
-                            "Search provider empty addonId=%s manifestUrl=%s query=\"%s\" type=%s",
-                            provider.id, provider.transportUrl, query, type,
+                            "Search provider done addonId=%s manifestUrl=%s query=\"%s\" type=%s raw=%d adult=%d accepted=%d merged=%d postFilter=%d",
+                            provider.id, provider.transportUrl, query, type, stats.raw, stats.adult,
+                            stats.accepted, stats.merged, stats.postFilter,
                         )
+                        if (stats.raw == 0) {
+                            Timber.d(
+                                "Search provider empty addonId=%s manifestUrl=%s query=\"%s\" type=%s",
+                                provider.id, provider.transportUrl, query, type,
+                            )
+                        }
+                        // Emit in merge-lock order so a slower/earlier snapshot can never
+                        // overwrite a later snapshot that already contains another addon.
+                        onProviderResult?.invoke(snapshot, stats)
                     }
-                    onProviderResult?.invoke(snapshot, stats)
                 }
             }
         }
