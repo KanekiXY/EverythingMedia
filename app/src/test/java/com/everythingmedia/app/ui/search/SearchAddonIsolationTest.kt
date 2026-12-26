@@ -144,6 +144,10 @@ class SearchAddonIsolationTest {
         assertEquals(2, uiState.results.size)
         assertTrue(uiState.results.any { it.providerName == "SceneFTP" })
         assertTrue(uiState.results.any { it.providerName == "Torrentio TB" })
+        assertEquals(
+            setOf("SceneFTP", "Torrentio TB"),
+            SearchUiState(results = finalList).results.map { it.providerName }.toSet(),
+        )
 
         // The composite dedup key must differ for the same id/title from two addons.
         assertNotEquals(
@@ -198,6 +202,43 @@ class SearchAddonIsolationTest {
             name = "SceneFTP",
             transportUrl = "https://scenefp.example/manifest.json",
             results = listOf(item("tt1160419", "Dune", providerId = "", providerName = "")),
+        )
+
+        val finalList = SearchAggregator.aggregate(
+            providers = listOf(torrentio, scenefp),
+            query = "dune",
+            type = null,
+            showAdult = true,
+        )
+
+        assertEquals(2, finalList.size)
+        assertEquals(
+            setOf("https://torrentio.strem.fun", "https://scenefp.example"),
+            finalList.map { it.providerId }.toSet(),
+        )
+        assertEquals(
+            setOf("Torrentio TB", "SceneFTP"),
+            SearchUiState(results = finalList).results.map { it.providerName }.toSet(),
+        )
+    }
+
+    @Test
+    fun shared_or_stale_item_provenance_is_restamped_per_dispatching_addon() = runBlocking {
+        val torrentio = FakeSearchProvider(
+            id = "https://torrentio.strem.fun",
+            name = "Torrentio TB",
+            transportUrl = "https://torrentio.strem.fun/manifest.json",
+            results = listOf(
+                item("tt1160419", "Dune", providerId = "shared", providerName = "Shared"),
+            ),
+        )
+        val scenefp = FakeSearchProvider(
+            id = "https://scenefp.example",
+            name = "SceneFTP",
+            transportUrl = "https://scenefp.example/manifest.json",
+            results = listOf(
+                item("tt1160419", "Dune", providerId = "shared", providerName = "Shared"),
+            ),
         )
 
         val finalList = SearchAggregator.aggregate(

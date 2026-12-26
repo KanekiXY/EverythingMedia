@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import com.everythingmedia.app.domain.model.MediaType
 import com.everythingmedia.app.domain.model.MediaTypeNormalizer
+import com.everythingmedia.app.domain.model.SearchResultPolicy
 import com.everythingmedia.app.ui.home.PosterCard
 
 @Composable
@@ -167,7 +168,7 @@ fun SearchScreen(
             ) {
                 items(
                     results,
-                    key = { "${it.type}:${it.id}:${it.providerId}" },
+                    key = { SearchResultPolicy.dedupKey(it) },
                     contentType = { "poster" },
                 ) { media ->
                     PosterCard(media) {

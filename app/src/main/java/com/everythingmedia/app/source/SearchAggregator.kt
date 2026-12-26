@@ -78,16 +78,11 @@ object SearchAggregator {
                         )
                         emptyList()
                     }
-                    // Attach provenance before merging so the composite key always has an addonId.
+                    // Attach provenance before merging so the composite key always uses the
+                    // dispatching provider's addonId, even if a response omitted or
+                    // misattributed provider metadata.
                     val owned = items.map { item ->
-                        if (item.providerId.isBlank() || item.providerName.isBlank()) {
-                            item.copy(
-                                providerId = item.providerId.ifBlank { provider.id },
-                                providerName = item.providerName.ifBlank { provider.name },
-                            )
-                        } else {
-                            item
-                        }
+                        item.copy(providerId = provider.id, providerName = provider.name)
                     }
                     val adult = owned.count { it.isAdultContent }
                     Timber.d(

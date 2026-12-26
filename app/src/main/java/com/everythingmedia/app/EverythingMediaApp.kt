@@ -47,9 +47,8 @@ class EverythingMediaApp : Application(), Configuration.Provider, SingletonImage
 
     override fun onCreate() {
         super.onCreate()
-        if (BuildConfig.DEBUG) {
-            timber.log.Timber.plant(timber.log.Timber.DebugTree())
-        }
+        // Keep diagnostics (including per-addon search raw counts) visible in release builds.
+        Timber.plant(Timber.DebugTree())
         // Register addon providers off the main thread: HomeViewModel collects
         // sourceManager.providers and refreshes as soon as they arrive.
         startupScope.launch {
