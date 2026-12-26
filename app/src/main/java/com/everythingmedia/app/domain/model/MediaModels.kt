@@ -127,6 +127,10 @@ data class StreamLink(
     val seeders: Int? = null,
     val providerId: String = "",
     val providerName: String = "",
+    /** Addon priority at fetch time; used for deterministic cross-addon ordering. */
+    val providerPriority: Int = 0,
+    /** Transport URL of the addon that returned this stream (manifest/debrid endpoint). */
+    val transportUrl: String = "",
     val headers: Map<String, String> = emptyMap(),
     val subtitles: List<Subtitle> = emptyList(),
     val sourceType: SourceType = SourceType.DIRECT,

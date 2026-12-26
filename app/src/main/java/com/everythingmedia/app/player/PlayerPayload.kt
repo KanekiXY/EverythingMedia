@@ -32,6 +32,10 @@ data class PlayerPayload(
     val rawType: String? = null,
     /** True when the stream came from an adult/NSFW item/source. */
     val isAdult: Boolean = false,
+    /** Source provenance of the selected stream (diagnostics/handoff). */
+    val addonName: String? = null,
+    /** Transport URL of the addon that provided the stream. */
+    val transportUrl: String? = null,
     val genres: List<String> = emptyList(),
     val poster: String? = null,
     val providerId: String? = null,

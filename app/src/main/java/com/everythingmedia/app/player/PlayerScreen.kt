@@ -114,6 +114,7 @@ import com.everythingmedia.app.domain.model.SkipIntroPolicy
 import com.everythingmedia.app.domain.model.SkipIntroWindow
 import com.everythingmedia.app.ui.theme.AccentVioletLight
 import com.everythingmedia.app.util.FormatUtils
+import timber.log.Timber
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -291,6 +292,11 @@ fun PlayerScreen(
     val playerKey = remember(payload) { payload.playbackKey() }
     val retainedPlayer = remember(playerKey) {
         viewModel.retainOrCreatePlayer(playerKey) {
+            Timber.d(
+                "Player media source url=%s addon=%s transportUrl=%s headers=%d subtitles=%d",
+                payload.url, payload.addonName, payload.transportUrl,
+                payload.headers.size, payload.subtitles.size,
+            )
             val headers = HashMap(payload.headers)
             val httpFactory = DefaultHttpDataSource.Factory()
                 .setDefaultRequestProperties(headers)

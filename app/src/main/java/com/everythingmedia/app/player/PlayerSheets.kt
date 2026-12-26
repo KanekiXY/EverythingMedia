@@ -810,6 +810,15 @@ private fun QualityOptionRow(
             )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            option.stream.providerName.takeIf { it.isNotBlank() }?.let { addon ->
+                Text(
+                    addon,
+                    color = AccentViolet,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),

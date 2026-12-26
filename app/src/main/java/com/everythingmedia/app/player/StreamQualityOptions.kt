@@ -29,8 +29,9 @@ object StreamQualityOptions {
 
     /**
      * Converts a raw stream list into an "Auto" entry (best available source) followed by one
-     * entry per resolution bucket present (4K, 1080p, 720p, 480p, ...). Multiple sources inside
-     * the same bucket are collapsed into the best one, with the count and metadata shown.
+     * entry per (resolution bucket, addon) pair so multi-addon sources stay individually
+     * selectable instead of being collapsed behind a single addon. Ordering is deterministic:
+     * quality first, then addon priority/name, then title/id.
      *
      * A single-source episode yields just the "Auto" row (no duplicate entry for its bucket).
      */
@@ -38,10 +39,9 @@ object StreamQualityOptions {
         val candidates = playable(streams)
         if (candidates.isEmpty()) return emptyList()
 
-        val categories = candidates.associateWith { StreamQualityParser.parse(it) }
-        val best = StreamQualityParser.sort(candidates, StreamSort.BEST_QUALITY).firstOrNull()
-            ?: return emptyList()
-        val bestCategory = categories[best] ?: StreamQualityCategory.OTHER
+        val sorted = StreamQualityParser.sort(candidates, StreamSort.BEST_QUALITY)
+        val best = sorted.first()
+        val bestCategory = StreamQualityParser.parse(best)
 
         val auto = StreamQualityOption(
             key = "auto",
@@ -56,25 +56,45 @@ object StreamQualityOptions {
 
         if (candidates.size == 1) return listOf(auto)
 
-        val perQuality = StreamQualityCategory.entries.mapNotNull { category ->
-            val matching = candidates.filter { categories[it] == category }
-            if (matching.isEmpty()) return@mapNotNull null
-            val chosen = StreamQualityParser.sort(matching, StreamSort.BEST_QUALITY).first()
+        // One group per (quality bucket, addon); the first stream of each group is the best
+        // because the list is pre-sorted with explicit tie-breakers.
+        val groups = LinkedHashMap<String, MutableList<StreamLink>>()
+        sorted.forEach { stream ->
+            val category = StreamQualityParser.parse(stream)
+            val groupKey = "${category.name}|${stream.providerId}|${stream.providerName}"
+            groups.getOrPut(groupKey) { mutableListOf() }.add(stream)
+        }
+        val usedKeys = HashSet<String>()
+        val options = groups.mapNotNull { (_, group) ->
+            val chosen = group.first()
+            val category = StreamQualityParser.parse(chosen)
             val label = when (category) {
                 StreamQualityCategory.OTHER -> chosen.quality?.takeIf { it.isNotBlank() } ?: "Other"
                 else -> category.label
             }
+            val baseKey = "${category.name}|${chosen.providerId.ifBlank { chosen.providerName }}"
+            val key = uniqueKey(baseKey, usedKeys)
             StreamQualityOption(
-                key = category.name,
+                key = key,
                 label = label,
                 badge = badgeFor(category),
-                detail = describe(chosen, category, matching.size, prefix = null),
+                detail = describe(chosen, category, group.size, prefix = null),
                 stream = chosen,
                 quality = category,
-                streamCount = matching.size,
+                streamCount = group.size,
             )
         }
-        return listOf(auto) + perQuality
+        return listOf(auto) + options
+    }
+
+    private fun uniqueKey(base: String, used: MutableSet<String>): String {
+        var key = base
+        var counter = 2
+        while (!used.add(key)) {
+            key = "$base#$counter"
+            counter++
+        }
+        return key
     }
 
     private fun badgeFor(category: StreamQualityCategory): String = when (category) {

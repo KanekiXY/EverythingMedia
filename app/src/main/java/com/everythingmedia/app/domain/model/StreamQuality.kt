@@ -52,20 +52,34 @@ object StreamQualityParser {
                 compareBy<StreamLink> { parse(it).ordinal }
                     .thenByDescending { it.seeders ?: 0 }
                     .thenByDescending { it.sizeBytes ?: 0L }
+                    .thenStable()
             )
             StreamSort.SMALLEST_SIZE -> streams.sortedWith(
                 compareBy<StreamLink> { it.sizeBytes == null }
                     .thenBy { it.sizeBytes ?: Long.MAX_VALUE }
                     .thenByDescending { it.seeders ?: 0 }
+                    .thenStable()
             )
             StreamSort.LARGEST_SIZE -> streams.sortedWith(
                 compareByDescending<StreamLink> { it.sizeBytes ?: -1L }
                     .thenByDescending { it.seeders ?: 0 }
+                    .thenStable()
             )
             StreamSort.MOST_SEEDERS -> streams.sortedWith(
                 compareByDescending<StreamLink> { it.seeders ?: 0 }
                     .thenByDescending { it.sizeBytes ?: 0L }
+                    .thenStable()
             )
         }
     }
+
+    /**
+     * Explicit tie-breakers so adding/removing an addon never scrambles picker order: addon
+     * priority, then addon name, then stream title, then the stream id.
+     */
+    private fun Comparator<StreamLink>.thenStable(): Comparator<StreamLink> =
+        thenBy { it.providerPriority }
+            .thenBy { it.providerName.lowercase() }
+            .thenBy { it.name.lowercase() }
+            .thenBy { it.id }
 }

@@ -18,6 +18,7 @@ import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.download.DownloadStorage
 import com.everythingmedia.app.source.SourceManager
 import com.everythingmedia.app.source.SourceProvider
+import com.everythingmedia.app.source.StreamResolution
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -231,12 +232,6 @@ class DetailViewModel @Inject constructor(
         val episode = _selectedEpisode.value
         // Anime/TV can expose episode metadata too, so always prefer the selected video id.
         val streamId = episode?.id?.takeIf { it.isNotBlank() } ?: currentId
-        val cacheKey = "$currentType|$currentId|$currentProviderId|$streamId"
-        streamCache[cacheKey]?.let { cached ->
-            _streams.value = cached
-            _isStreamsLoading.value = false
-            return
-        }
         _streams.value = emptyList()
         _isStreamsLoading.value = true
         streamsJob = viewModelScope.launch(Dispatchers.IO) {
@@ -261,61 +256,54 @@ class DetailViewModel @Inject constructor(
                     )
                     sourceManager.getEnabled()
                 }
-                val collected = LinkedHashMap<String, StreamLink>()
-                val lock = Any()
-                supervisorScope {
-                    providers.forEach { provider ->
-                        launch {
-                            val result = try {
-                                withTimeoutOrNull(STREAM_TIMEOUT_MS) {
-                                    sourceManager.getStreams(provider, currentType, streamId)
-                                }.also { timedOut ->
-                                    if (timedOut == null) {
-                                        Timber.w(
-                                            "Detail stream timeout addon=%s id=%s type=%s mediaId=%s timeoutMs=%d",
-                                            provider.name, provider.id, currentType, streamId, STREAM_TIMEOUT_MS,
-                                        )
-                                    }
-                                } ?: emptyList()
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Timber.w(
-                                    e,
-                                    "Detail stream provider failed addon=%s type=%s mediaId=%s reason=%s",
-                                    provider.name, currentType, streamId, e.message,
-                                )
-                                emptyList()
-                            }
-                            if (result.isNotEmpty() && requestId == streamsRequestId) {
-                                val snapshot = synchronized(lock) {
-                                    result.forEach { link ->
-                                        collected.putIfAbsent(link.url ?: link.id, link)
-                                    }
-                                    collected.values.toList()
-                                }
-                                _streams.value = snapshot
-                            } else if (requestId == streamsRequestId) {
-                                Timber.d(
-                                    "Detail stream provider empty addon=%s type=%s mediaId=%s",
-                                    provider.name, currentType, streamId,
-                                )
-                            }
+                if (requestId != streamsRequestId) return@launch
+                // Cache key includes the full addon set so installing/removing an addon never
+                // serves a stale single-addon stream list.
+                val cacheKey = "$currentType|$currentId|$streamId|" +
+                    providers.map { it.id }.sorted().joinToString(",")
+                streamCache[cacheKey]?.let { cached ->
+                    if (requestId == streamsRequestId) {
+                        _streams.value = cached
+                        _isStreamsLoading.value = false
+                    }
+                    return@launch
+                }
+                val rawTotal = java.util.concurrent.atomic.AtomicInteger()
+                val timeoutTotal = java.util.concurrent.atomic.AtomicInteger()
+                val errorTotal = java.util.concurrent.atomic.AtomicInteger()
+                val result = StreamResolution.fetchAll(
+                    providers = providers,
+                    type = currentType,
+                    id = streamId,
+                    perAddonTimeoutMs = STREAM_TIMEOUT_MS,
+                    fetch = { provider, t, s -> sourceManager.getStreams(provider, t, s) },
+                    isCurrentRequest = { requestId == streamsRequestId },
+                    onAddonResult = { r ->
+                        rawTotal.addAndGet(r.raw)
+                        if (r.timedOut) timeoutTotal.incrementAndGet()
+                        if (r.error != null) errorTotal.incrementAndGet()
+                        Timber.d(
+                            "Detail stream addon done addon=%s id=%s raw=%d kept=%d timeout=%s error=%s",
+                            r.addonName, r.addonId, r.raw, r.kept, r.timedOut, r.error,
+                        )
+                    },
+                    onPublish = { snapshot ->
+                        if (requestId == streamsRequestId) {
+                            _streams.value = snapshot
                         }
-                    }
+                    },
+                )
+                if (requestId != streamsRequestId) return@launch
+                if (result.isNotEmpty()) {
+                    streamCache[cacheKey] = result
                 }
-                if (requestId == streamsRequestId) {
-                    val finalSnapshot = synchronized(lock) { collected.values.toList() }
-                    if (finalSnapshot.isNotEmpty()) {
-                        streamCache[cacheKey] = finalSnapshot
-                    }
-                    _streams.value = finalSnapshot
-                    _isStreamsLoading.value = false
-                    Timber.d(
-                        "Detail streams done type=%s mediaId=%s providers=%d streams=%d",
-                        currentType, streamId, providers.size, finalSnapshot.size,
-                    )
-                }
+                _streams.value = result
+                _isStreamsLoading.value = false
+                Timber.d(
+                    "Detail streams done type=%s mediaId=%s addons=%d raw=%d dedup=%d timeouts=%d errors=%d",
+                    currentType, streamId, providers.size, rawTotal.get(), result.size,
+                    timeoutTotal.get(), errorTotal.get(),
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -445,6 +445,8 @@ private fun buildPlayerPayload(
         mediaType = canonicalType,
         rawType = rawType,
         isAdult = isAdult,
+        addonName = stream.providerName.takeIf { it.isNotBlank() },
+        transportUrl = stream.transportUrl.takeIf { it.isNotBlank() },
         genres = meta?.genres.orEmpty(),
         poster = meta?.poster,
         providerId = stream.providerId,

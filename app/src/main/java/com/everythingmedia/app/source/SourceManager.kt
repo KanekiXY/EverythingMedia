@@ -153,14 +153,37 @@ class SourceManager @Inject constructor() {
                 }
             }.awaitAll().toMap()
         }
+        // Strict id-prefix matching: a provider that declares idPrefixes which reject this id
+        // is not queried (declared prefixes act as an allow-list; missing/null prefixes keep
+        // matching everything). The provider that supplied the catalog row is always exempt.
+        val strictlyMatched = candidates.filter { candidate ->
+            candidate.id == preferredProviderId || matched[candidate.id] == true
+        }
+        val finalCandidates = if (strictlyMatched.isEmpty()) {
+            Timber.w(
+                "Id-prefix strict filter removed every candidate resource=%s type=%s mediaId=%s candidates=%s; falling back to full candidate pool",
+                resource, type, id,
+                candidates.joinToString(",") { "${it.name}(${it.id})" },
+            )
+            candidates
+        } else if (strictlyMatched.size != candidates.size) {
+            val excluded = candidates.filterNot { it in strictlyMatched }
+            Timber.d(
+                "Lookup excluded id-prefix non-matching addons resource=%s type=%s mediaId=%s excluded=%s",
+                resource, type, id, excluded.joinToString(",") { "${it.name}(${it.id})" },
+            )
+            strictlyMatched
+        } else {
+            strictlyMatched
+        }
         val ranked = SourceLookupPolicy.rankProviders(
-            providers = candidates,
+            providers = finalCandidates,
             preferredProviderId = preferredProviderId,
             idMatchedProviderIds = matched.filterValues { it }.keys,
         )
         Timber.d(
             "Lookup providers resource=%s type=%s mediaId=%s preferred=%s candidates=%d ordered=%s",
-            resource, type, id, preferredProviderId, candidates.size,
+            resource, type, id, preferredProviderId, finalCandidates.size,
             ranked.joinToString(",") { it.name },
         )
         return ranked
@@ -230,6 +253,7 @@ class SourceManager @Inject constructor() {
     suspend fun getStreams(provider: SourceProvider, type: String, id: String): List<StreamLink> {
         return try {
             provider.getStreams(type, id)
+                .map { stream -> StreamResolution.withProvenance(stream, provider) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -11,6 +11,7 @@ import com.everythingmedia.app.domain.model.Episode
 import com.everythingmedia.app.domain.model.SkipIntroConfig
 import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.source.SourceManager
+import com.everythingmedia.app.source.StreamResolution
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -347,40 +348,31 @@ class PlayerViewModel @Inject constructor(
         if (providers.isEmpty()) {
             return Result.failure(IllegalStateException("No stream sources are enabled"))
         }
-        val collected = ConcurrentHashMap<String, StreamLink>()
-        supervisorScope {
-            providers.forEach { provider ->
-                launch(Dispatchers.IO) {
-                    val result = try {
-                        withTimeoutOrNull(STREAM_TIMEOUT_MS) {
-                            sourceManager.getStreams(provider, type, videoId)
-                        }.also { timedOut ->
-                            if (timedOut == null) {
-                                Timber.w(
-                                    "Player stream timeout addon=%s type=%s videoId=%s timeoutMs=%d",
-                                    provider.name, type, videoId, STREAM_TIMEOUT_MS,
-                                )
-                            }
-                        } ?: emptyList()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Timber.w(
-                            e,
-                            "Player stream provider failed addon=%s type=%s videoId=%s reason=%s",
-                            provider.name, type, videoId, e.message,
-                        )
-                        emptyList()
-                    }
-                    result.forEach { stream ->
-                        val key = stream.url ?: stream.id.takeIf { it.isNotBlank() } ?: return@forEach
-                        // First provider wins (providers are ordered with the current source first).
-                        collected.putIfAbsent(key, stream)
-                    }
-                }
-            }
-        }
-        val options = StreamQualityOptions.build(collected.values.toList())
+        val rawTotal = java.util.concurrent.atomic.AtomicInteger()
+        val timeoutTotal = java.util.concurrent.atomic.AtomicInteger()
+        val errorTotal = java.util.concurrent.atomic.AtomicInteger()
+        val streams = StreamResolution.fetchAll(
+            providers = providers,
+            type = type,
+            id = videoId,
+            perAddonTimeoutMs = STREAM_TIMEOUT_MS,
+            fetch = { provider, t, v -> sourceManager.getStreams(provider, t, v) },
+            onAddonResult = { r ->
+                rawTotal.addAndGet(r.raw)
+                if (r.timedOut) timeoutTotal.incrementAndGet()
+                if (r.error != null) errorTotal.incrementAndGet()
+                Timber.d(
+                    "Player stream addon done addon=%s id=%s raw=%d kept=%d timeout=%s error=%s",
+                    r.addonName, r.addonId, r.raw, r.kept, r.timedOut, r.error,
+                )
+            },
+        )
+        Timber.d(
+            "Player streams done type=%s mediaId=%s videoId=%s addons=%d raw=%d dedup=%d timeouts=%d errors=%d",
+            type, mediaId, videoId, providers.size, rawTotal.get(), streams.size,
+            timeoutTotal.get(), errorTotal.get(),
+        )
+        val options = StreamQualityOptions.build(streams)
         return if (options.isEmpty()) {
             Result.failure(IllegalStateException("No playable sources found for this episode"))
         } else {

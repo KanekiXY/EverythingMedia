@@ -9,6 +9,13 @@ interface SourceProvider {
     val isEnabled: Boolean
     val isAdult: Boolean
 
+    /**
+     * Transport URL of the addon (manifest URL for Stremio, repository URL for other kinds).
+     * Attached to every returned [StreamLink] as immutable source provenance for diagnostics
+     * and debrid/proxy routing.
+     */
+    val transportUrl: String get() = ""
+
     suspend fun getCatalogs(): List<Catalog>
     suspend fun getCatalogItems(catalog: Catalog, extras: Map<String, String> = emptyMap()): List<MediaItem>
     suspend fun getMeta(type: String, id: String): MediaMeta?

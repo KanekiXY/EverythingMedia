@@ -30,6 +30,9 @@ class StremioSourceProvider(
     private val cachedManifestJson: String = "",
 ) : SourceProvider {
 
+    /** Transport URL attached to returned streams for provenance/diagnostics. */
+    override val transportUrl: String get() = manifestUrl
+
     @Volatile
     private var manifest: StremioManifest? = null
     private val manifestMutex = Mutex()
@@ -547,6 +550,8 @@ class StremioSourceProvider(
             seeders = extractSeeders(text),
             providerId = providerId,
             providerName = providerName,
+            providerPriority = priority,
+            transportUrl = manifestUrl,
             headers = hints,
             subtitles = subtitles?.mapNotNull { s ->
                 val subUrl = s.url ?: return@mapNotNull null

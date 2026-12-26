@@ -42,6 +42,7 @@ import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.domain.model.StreamQualityCategory
 import com.everythingmedia.app.domain.model.StreamQualityParser
 import com.everythingmedia.app.domain.model.StreamSort
+import com.everythingmedia.app.source.StreamResolution
 import com.everythingmedia.app.ui.theme.AccentViolet
 import com.everythingmedia.app.ui.theme.Obsidian
 import com.everythingmedia.app.ui.theme.SurfaceDark
@@ -64,10 +65,24 @@ fun StreamPickerSheet(
     var selectedQuality by remember { mutableStateOf<StreamQualityCategory?>(null) }
     var sort by remember { mutableStateOf(StreamSort.BEST_QUALITY) }
 
-    val counts = StreamQualityCategory.values().associateWith { cat ->
-        streams.count { StreamQualityParser.parse(it) == cat }
+    // Addon grouping: ordered by the deterministic stream sort (addon priority/name), each chip
+    // carries a count badge. The selection falls back to "All" when its addon disappears.
+    val sortedDefault = remember(streams) { StreamQualityParser.sort(streams, StreamSort.BEST_QUALITY) }
+    val addons = remember(sortedDefault) {
+        sortedDefault
+            .groupBy { it.providerId.ifBlank { it.providerName } }
+            .map { (addonKey, list) ->
+                val first = list.first()
+                Triple(addonKey, first.providerName.ifBlank { "Addon" }, list.size)
+            }
     }
-    val filtered = streams.filter { s ->
+    var selectedAddonKey by remember { mutableStateOf<String?>(null) }
+    val effectiveAddonKey = selectedAddonKey?.takeIf { key -> addons.any { it.first == key } }
+
+    val addonFiltered = streams.filter { s ->
+        effectiveAddonKey == null || (s.providerId.ifBlank { s.providerName }) == effectiveAddonKey
+    }
+    val filtered = addonFiltered.filter { s ->
         selectedQuality == null || StreamQualityParser.parse(s) == selectedQuality
     }
     val sorted = StreamQualityParser.sort(filtered, sort)
@@ -79,25 +94,47 @@ fun StreamPickerSheet(
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pick Stream", style = MaterialTheme.typography.titleLarge, color = TextPrimary, fontWeight = FontWeight.Bold)
-            Text("${streams.size} streams available", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Text("${streams.size} streams from ${addons.size} addon${if (addons.size == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
             LazyColumn {
                 item {
                     androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
                             FilterChip(
+                                selected = effectiveAddonKey == null,
+                                onClick = { selectedAddonKey = null },
+                                label = { Text("All addons (${streams.size})", maxLines = 1) },
+                            )
+                        }
+                        addons.forEach { (addonKey, addonName, count) ->
+                            item {
+                                FilterChip(
+                                    selected = effectiveAddonKey == addonKey,
+                                    onClick = { selectedAddonKey = if (effectiveAddonKey == addonKey) null else addonKey },
+                                    label = { Text("$addonName ($count)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                )
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(8.dp)) }
+                item {
+                    androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            FilterChip(
                                 selected = selectedQuality == null,
                                 onClick = { selectedQuality = null },
-                                label = { Text("All (${streams.size})", maxLines = 1) },
+                                label = { Text("All (${addonFiltered.size})", maxLines = 1) },
                             )
                         }
                         StreamQualityCategory.values().forEach { cat ->
+                            val count = addonFiltered.count { StreamQualityParser.parse(it) == cat }
                             item {
                                 FilterChip(
                                     selected = selectedQuality == cat,
                                     onClick = { selectedQuality = cat },
-                                    label = { Text("${cat.label} (${counts[cat] ?: 0})", maxLines = 1) },
-                                    enabled = (counts[cat] ?: 0) > 0,
+                                    label = { Text("${cat.label} ($count)", maxLines = 1) },
+                                    enabled = count > 0,
                                 )
                             }
                         }
@@ -116,7 +153,7 @@ fun StreamPickerSheet(
                     }
                 }
                 item { Spacer(Modifier.height(8.dp)) }
-                items(sorted, key = { it.id }, contentType = { "stream" }) { stream ->
+                items(sorted, key = { StreamResolution.rowKey(it) }, contentType = { "stream" }) { stream ->
                     StreamRowCard(stream, onPlay = { onPlay(stream) }, onDownload = { onDownload(stream) })
                     Spacer(Modifier.height(8.dp))
                 }

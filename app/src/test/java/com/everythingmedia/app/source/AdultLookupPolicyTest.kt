@@ -130,7 +130,9 @@ class AdultLookupPolicyTest {
             preferredProviderId = "",
         )
 
-        assertEquals(listOf("tpb", "other-adult"), ordered.map { it.id })
+        // Strict id-prefix matching: only the addon whose declared prefixes accept the custom
+        // id is queried; otherAdult declares `other:` and is excluded from the stream pool.
+        assertEquals(listOf("tpb"), ordered.map { it.id })
         assertTrue(
             matching.idChecks.any { it == Triple("Porn", "jstrm:scene:1", "stream") },
         )
