@@ -5,16 +5,27 @@ import androidx.lifecycle.viewModelScope
 import com.everythingmedia.app.data.local.db.AddonEntity
 import com.everythingmedia.app.data.local.db.RepoDao
 import com.everythingmedia.app.data.local.db.RepoEntity
+import com.everythingmedia.app.data.repository.AddonInstallResult
 import com.everythingmedia.app.data.repository.AddonRepository
+import com.everythingmedia.app.domain.model.AddonPreset
 import com.everythingmedia.app.domain.model.AddonStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import javax.inject.Inject
+
+data class PresetInstallState(
+    val installing: Boolean = false,
+    val installed: Boolean = false,
+    val error: String? = null,
+)
 
 @HiltViewModel
 class AddonsViewModel @Inject constructor(
@@ -27,9 +38,38 @@ class AddonsViewModel @Inject constructor(
     val repos: StateFlow<List<RepoEntity>> = repoDao.getAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val _presetStates = MutableStateFlow<Map<String, PresetInstallState>>(emptyMap())
+    val presetStates: StateFlow<Map<String, PresetInstallState>> = _presetStates.asStateFlow()
+
     fun addAddon(url: String) {
         if (url.isBlank()) return
         viewModelScope.launch { addonRepository.addAddon(url) }
+    }
+
+    fun installPreset(preset: AddonPreset) {
+        if (_presetStates.value[preset.id]?.installing == true) return
+        _presetStates.update { it + (preset.id to PresetInstallState(installing = true)) }
+        viewModelScope.launch {
+            val result = try {
+                addonRepository.installPreset(preset)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AddonInstallResult(addon = null, errorMessage = e.message ?: "Could not install addon")
+            }
+            _presetStates.update { states ->
+                if (result.errorMessage == null && result.addon != null) {
+                    states + (preset.id to PresetInstallState(installed = true))
+                } else {
+                    states + (
+                        preset.id to PresetInstallState(
+                            installed = false,
+                            error = result.errorMessage ?: "Could not install addon",
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun removeAddon(id: String) {

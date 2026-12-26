@@ -6,6 +6,7 @@ import com.everythingmedia.app.data.connectivity.NetworkMonitor
 import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.domain.model.MediaItem
 import com.everythingmedia.app.domain.model.MediaType
+import com.everythingmedia.app.domain.model.SearchResultPolicy
 import com.everythingmedia.app.source.SourceManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -36,7 +38,7 @@ class SearchViewModel @Inject constructor(
     val isOnline = networkMonitor.isOnline
 
     val showAdultContent: StateFlow<Boolean> = settingsRepository.showAdultContent
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
@@ -60,6 +62,19 @@ class SearchViewModel @Inject constructor(
     private val cache = LinkedHashMap<String, Pair<Long, List<MediaItem>>>()
     private var searchJob: Job? = null
     private var searchGeneration = 0L
+
+    init {
+        // React to the NSFW preference changing while a search screen is alive.
+        viewModelScope.launch {
+            settingsRepository.showAdultContent
+                .drop(1)
+                .collect {
+                    if (_query.value.trim().length >= 2) {
+                        scheduleSearch(debounceMs = 0L, force = true)
+                    }
+                }
+        }
+    }
 
     fun setQuery(q: String) {
         if (_query.value == q) return
@@ -113,7 +128,7 @@ class SearchViewModel @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            false
+            true
         }
         val providerKey = providers.joinToString(",") { it.id }
         val cacheKey = "$providerKey|$trimmed|${type?.name.orEmpty()}|$showAdult"
@@ -158,20 +173,13 @@ class SearchViewModel @Inject constructor(
                             emptyList()
                         }
                         if (generation != searchGeneration) return@launch
-                        val matching = items.filter { item ->
-                            val typeMatches = type == null || item.type == type
-                            typeMatches && (showAdult || item.type != MediaType.ADULT)
-                        }
                         val snapshot = mutex.withLock {
-                            matching.forEach { item ->
-                                // The same id can exist as different media types (e.g. movie and adult).
-                                val key = "${item.type}:${item.id}"
-                                val existing = dedup[key]
-                                if (existing == null || better(item, existing)) {
-                                    dedup[key] = item
+                            items.forEach { item ->
+                                if (SearchResultPolicy.matchesAdult(item, showAdult)) {
+                                    SearchResultPolicy.add(dedup, item)
                                 }
                             }
-                            dedup.values.toList()
+                            SearchResultPolicy.filter(dedup.values, type, showAdult = true)
                         }
                         if (generation == searchGeneration) {
                             _results.value = snapshot
@@ -206,12 +214,6 @@ class SearchViewModel @Inject constructor(
         val now = System.currentTimeMillis()
         val expired = cache.filterValues { now - it.first >= CACHE_TTL_MS }.keys.toList()
         expired.forEach { cache.remove(it) }
-    }
-
-    private fun better(new: MediaItem, old: MediaItem): Boolean {
-        val newScore = (if (new.poster.isNullOrBlank()) 0 else 1) + (if (new.description.isNullOrBlank()) 0 else 1)
-        val oldScore = (if (old.poster.isNullOrBlank()) 0 else 1) + (if (old.description.isNullOrBlank()) 0 else 1)
-        return newScore > oldScore
     }
 
     companion object {

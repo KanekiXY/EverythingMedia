@@ -14,7 +14,10 @@ import com.everythingmedia.app.data.local.db.RepoEntity
 import com.everythingmedia.app.data.preferences.OrientationMode
 import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.data.security.SecureTokenStore
+import com.everythingmedia.app.domain.model.HomeCatalogPolicy
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.SkipIntroConfig
+import com.everythingmedia.app.domain.model.StremioManifest
 import com.everythingmedia.app.download.DownloadMigrator
 import com.everythingmedia.app.download.DownloadStorage
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -50,6 +53,7 @@ data class BackupAddon(
     val isAdult: Boolean = false,
     val priority: Int = 0,
     val type: String = "stremio",
+    val manifestJson: String = "",
 )
 
 @Serializable
@@ -65,11 +69,12 @@ data class BackupRepo(
 data class BackupFile(
     val version: Int = 1,
     val wifiOnlyDownloads: Boolean = false,
-    val showAdultContent: Boolean = false,
+    val showAdultContent: Boolean = true,
     val videoOrientation: String = OrientationMode.AUTO.storageValue,
     val skipIntroEnabled: Boolean? = null,
     val skipIntroStartMs: Long? = null,
     val skipIntroEndMs: Long? = null,
+    val hiddenHomeCatalogs: List<String> = emptyList(),
     val addons: List<BackupAddon> = emptyList(),
     val repos: List<BackupRepo> = emptyList(),
 )
@@ -87,6 +92,22 @@ data class DownloadMigrationState(
     val running: Boolean = false,
     val done: Int = 0,
     val total: Int = 0,
+)
+
+data class HomeCatalogSettingItem(
+    val key: String,
+    val catalogId: String,
+    val name: String,
+    val type: String,
+    val isAdult: Boolean,
+    val visible: Boolean,
+)
+
+data class HomeCatalogSettingGroup(
+    val addonId: String,
+    val addonName: String,
+    val addonIsAdult: Boolean,
+    val catalogs: List<HomeCatalogSettingItem>,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -107,7 +128,14 @@ class SettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val showAdultContent: StateFlow<Boolean> = settingsRepository.showAdultContent
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val homeCatalogGroups: StateFlow<List<HomeCatalogSettingGroup>> = combine(
+        addonDao.getAllAddons(),
+        settingsRepository.hiddenHomeCatalogs,
+    ) { addons, hidden ->
+        buildHomeCatalogGroups(addons, hidden)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val videoOrientation: StateFlow<OrientationMode> = settingsRepository.videoOrientation
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OrientationMode.AUTO)
@@ -152,6 +180,41 @@ class SettingsViewModel @Inject constructor(
     private val _downloadMigration = MutableStateFlow(DownloadMigrationState())
     val downloadMigration: StateFlow<DownloadMigrationState> = _downloadMigration.asStateFlow()
 
+    private fun buildHomeCatalogGroups(
+        addons: List<AddonEntity>,
+        hidden: Set<String>,
+    ): List<HomeCatalogSettingGroup> {
+        return addons.mapNotNull { addon ->
+            if (addon.manifestJson.isBlank()) return@mapNotNull null
+            val manifest = try {
+                json.decodeFromString<StremioManifest>(addon.manifestJson)
+            } catch (_: Exception) {
+                return@mapNotNull null
+            }
+            val catalogs = manifest.catalogs.map { catalog ->
+                val type = catalog.type.ifBlank { "movie" }
+                val key = HomeCatalogPolicy.key(addon.id, type, catalog.id)
+                HomeCatalogSettingItem(
+                    key = key,
+                    catalogId = catalog.id,
+                    name = catalog.name?.takeIf { it.isNotBlank() } ?: catalog.id,
+                    type = type,
+                    isAdult = addon.isAdult ||
+                        catalog.behaviorHints?.adult == true ||
+                        MediaTypeNormalizer.isAdultType(type),
+                    visible = HomeCatalogPolicy.isVisible(key, hidden),
+                )
+            }
+            if (catalogs.isEmpty()) return@mapNotNull null
+            HomeCatalogSettingGroup(
+                addonId = addon.id,
+                addonName = addon.name,
+                addonIsAdult = addon.isAdult,
+                catalogs = catalogs,
+            )
+        }
+    }
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -186,6 +249,31 @@ class SettingsViewModel @Inject constructor(
                 throw e
             } catch (_: Exception) {
                 _message.value = "Could not save setting"
+            }
+        }
+    }
+
+    fun setHomeCatalogVisible(key: String, visible: Boolean) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setHomeCatalogVisible(key, visible)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _message.value = "Could not save catalog visibility"
+            }
+        }
+    }
+
+    fun resetHomeCatalogs() {
+        viewModelScope.launch {
+            try {
+                settingsRepository.resetHomeCatalogVisibility()
+                _message.value = "All Home catalogs are visible again"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _message.value = "Could not reset Home catalogs"
             }
         }
     }
@@ -376,6 +464,7 @@ class SettingsViewModel @Inject constructor(
                             isAdult = addon.isAdult,
                             priority = addon.priority,
                             type = addon.type,
+                            manifestJson = addon.manifestJson,
                         )
                     }
                     val repos = repoDao.getAll().first().map { repo ->
@@ -393,6 +482,7 @@ class SettingsViewModel @Inject constructor(
                         wifiOnlyDownloads = settingsRepository.wifiOnlyDownloads.first(),
                         showAdultContent = settingsRepository.showAdultContent.first(),
                         videoOrientation = settingsRepository.videoOrientation.first().storageValue,
+                        hiddenHomeCatalogs = settingsRepository.hiddenHomeCatalogs.first().toList(),
                         skipIntroEnabled = skipIntro.enabled,
                         skipIntroStartMs = skipIntro.fallbackStartMs,
                         skipIntroEndMs = skipIntro.fallbackEndMs,
@@ -457,6 +547,7 @@ class SettingsViewModel @Inject constructor(
                                 isAdult = addon.isAdult,
                                 priority = addon.priority,
                                 type = addon.type.takeIf { it == "stremio" || it == "cloudstream_repo" } ?: "stremio",
+                                manifestJson = addon.manifestJson,
                             )
                         )
                     }
@@ -475,6 +566,7 @@ class SettingsViewModel @Inject constructor(
                     }
                     settingsRepository.setWifiOnlyDownloads(backup.wifiOnlyDownloads)
                     settingsRepository.setShowAdultContent(backup.showAdultContent)
+                    settingsRepository.setHiddenHomeCatalogs(backup.hiddenHomeCatalogs.toSet())
                     settingsRepository.setVideoOrientation(OrientationMode.fromStorage(backup.videoOrientation))
                     backup.skipIntroEnabled?.let { settingsRepository.setSkipIntroEnabled(it) }
                     val backupStart = backup.skipIntroStartMs

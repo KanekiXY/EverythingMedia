@@ -8,18 +8,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -28,6 +32,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -51,6 +56,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import com.everythingmedia.app.data.local.db.AddonEntity
 import com.everythingmedia.app.data.local.db.RepoEntity
+import com.everythingmedia.app.data.repository.AddonUrls
+import com.everythingmedia.app.domain.model.AddonPreset
+import com.everythingmedia.app.domain.model.AddonPresets
 import com.everythingmedia.app.domain.model.AddonStatus
 import com.everythingmedia.app.ui.theme.SurfaceDark
 import com.everythingmedia.app.ui.theme.TextPrimary
@@ -67,6 +75,8 @@ fun AddonsScreen(
     val addons by viewModel.addons.collectAsStateWithLifecycle()
     val repos by viewModel.repos.collectAsStateWithLifecycle()
     val statuses by viewModel.statuses.collectAsStateWithLifecycle()
+    val presetStates by viewModel.presetStates.collectAsStateWithLifecycle()
+    val presets = remember { AddonPresets.adult }
     val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -115,25 +125,56 @@ fun AddonsScreen(
         Column(Modifier.padding(padding)) {
             TabRow(selectedTabIndex = tab) {
                 Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Addons") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Repositories") })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Presets") })
+                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Repositories") })
             }
-            if (tab == 0) {
-                if (addons.isEmpty()) {
-                    EmptyMessage("No addons yet. Tap + to add a Stremio addon manifest URL.")
-                } else {
-                    LazyColumn(Modifier.fillMaxSize().padding(8.dp)) {
-                        items(addons, key = { it.id }, contentType = { "addon" }) { addon ->
-                            AddonRow(addon, statuses[addon.id], viewModel)
+            when (tab) {
+                0 -> {
+                    if (addons.isEmpty()) {
+                        EmptyMessage("No addons yet. Tap + to add a Stremio addon manifest URL.")
+                    } else {
+                        LazyColumn(Modifier.fillMaxSize().padding(8.dp)) {
+                            items(addons, key = { it.id }, contentType = { "addon" }) { addon ->
+                                AddonRow(addon, statuses[addon.id], viewModel)
+                            }
                         }
                     }
                 }
-            } else {
-                if (repos.isEmpty()) {
-                    EmptyMessage("No repositories yet. Repository plugins are stored and toggleable; plugin loading is not enabled in this build.")
-                } else {
+                1 -> {
                     LazyColumn(Modifier.fillMaxSize().padding(8.dp)) {
-                        items(repos, key = { it.id }, contentType = { "repo" }) { repo ->
-                            RepoRow(repo, viewModel)
+                        item(key = "presets-warning") {
+                            Text(
+                                "Adult (18+) presets. Nothing is installed or enabled until you tap Install.",
+                                color = TextSecondary,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                            )
+                        }
+                        items(presets, key = { it.id }, contentType = { "preset" }) { preset ->
+                            val baseUrl = remember(preset.transportUrl) {
+                                AddonUrls.baseOrNull(preset.transportUrl)
+                            }
+                            val existing = addons.firstOrNull { addon ->
+                                addon.baseUrl.trimEnd('/') == baseUrl ||
+                                    addon.id.trimEnd('/') == baseUrl
+                            }
+                            AddonPresetRow(
+                                preset = preset,
+                                existing = existing,
+                                state = presetStates[preset.id],
+                                onInstall = { viewModel.installPreset(preset) },
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    if (repos.isEmpty()) {
+                        EmptyMessage("No repositories yet. Repository plugins are stored and toggleable; plugin loading is not enabled in this build.")
+                    } else {
+                        LazyColumn(Modifier.fillMaxSize().padding(8.dp)) {
+                            items(repos, key = { it.id }, contentType = { "repo" }) { repo ->
+                                RepoRow(repo, viewModel)
+                            }
                         }
                     }
                 }
@@ -237,6 +278,98 @@ fun AddonRow(addon: AddonEntity, status: AddonStatus?, vm: AddonsViewModel) {
                     )
                 },
             )
+        }
+    }
+}
+
+@Composable
+fun AddonPresetRow(
+    preset: AddonPreset,
+    existing: AddonEntity?,
+    state: PresetInstallState?,
+    onInstall: () -> Unit,
+) {
+    val installedAndEnabled = existing?.isEnabled == true || state?.installed == true
+    Card(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(preset.name, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
+                        if (preset.isAdult) {
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            ) {
+                                Text(
+                                    "18+ ADULT",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(preset.description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                }
+            }
+            Text(
+                "Types: ${preset.supportedTypes.joinToString(", ")}",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+            )
+            Text(
+                "Catalogs: ${preset.catalogs.joinToString(", ") { it.name }}",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+                maxLines = 2,
+            )
+            Text(
+                preset.transportUrl,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+                maxLines = 1,
+            )
+            state?.error?.let { message ->
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onInstall,
+                    enabled = !installedAndEnabled && state?.installing != true,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    if (state?.installing == true) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.width(16.dp).height(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        when {
+                            state?.installing == true -> "Installing..."
+                            state?.error != null -> "Retry"
+                            installedAndEnabled -> "Enabled"
+                            existing != null -> "Enable"
+                            else -> "Install"
+                        },
+                        maxLines = 1,
+                    )
+                }
+                if (installedAndEnabled) {
+                    Spacer(Modifier.width(8.dp))
+                    Text("Installed", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                }
+            }
         }
     }
 }

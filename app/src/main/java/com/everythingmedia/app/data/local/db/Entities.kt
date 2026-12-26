@@ -16,6 +16,8 @@ data class AddonEntity(
     val priority: Int = 0,
     val type: String = "stremio", // stremio | cloudstream_repo
     val installedAt: Long = System.currentTimeMillis(),
+    /** Serialized manifest snapshot preserving types, catalogs, idPrefixes and behaviorHints. */
+    val manifestJson: String = "",
 )
 
 @Entity(tableName = "repos")

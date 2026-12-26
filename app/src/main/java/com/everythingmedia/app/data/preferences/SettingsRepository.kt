@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.everythingmedia.app.domain.model.SkipIntroConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -25,6 +26,7 @@ class SettingsRepository @Inject constructor(
 ) {
     private val wifiOnlyKey = booleanPreferencesKey("wifi_only_downloads")
     private val showAdultKey = booleanPreferencesKey("show_adult_content")
+    private val hiddenHomeCatalogsKey = stringSetPreferencesKey("hidden_home_catalogs")
     private val videoOrientationKey = stringPreferencesKey("default_video_orientation")
     private val downloadsTreeUriKey = stringPreferencesKey("downloads_tree_uri")
     private val downloadsTreeNameKey = stringPreferencesKey("downloads_tree_name")
@@ -40,9 +42,23 @@ class SettingsRepository @Inject constructor(
     val wifiOnlyDownloads: Flow<Boolean> = prefs.map { it[wifiOnlyKey] ?: false }
         .distinctUntilChanged()
 
-    /** Adult addons/catalogs are hidden by default until the user opts in from Settings. */
-    val showAdultContent: Flow<Boolean> = prefs.map { it[showAdultKey] ?: false }
+    /**
+     * Explicit NSFW preference. Defaults to true so installed adult/XXX addons and catalogs
+     * are never silently dropped until the user turns them off in Settings.
+     */
+    val showAdultContent: Flow<Boolean> = prefs.map { it[showAdultKey] ?: true }
         .distinctUntilChanged()
+
+    /** Alias kept for callers that prefer the explicit allowAdultContent name. */
+    val allowAdultContent: Flow<Boolean> get() = showAdultContent
+
+    /**
+     * Persistent per-catalog hidden keys in `${addonId}:${type}:${catalogId}` form. Catalogs
+     * absent from this set are visible by default, including newly installed catalogs.
+     */
+    val hiddenHomeCatalogs: Flow<Set<String>> = prefs.map { values ->
+        values[hiddenHomeCatalogsKey] ?: emptySet()
+    }.distinctUntilChanged()
 
     /** Persistent video orientation lock (unlocked sensor / landscape / portrait), shared by every video. */
     val videoOrientation: Flow<OrientationMode> = prefs.map {
@@ -86,6 +102,30 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setShowAdultContent(enabled: Boolean) {
         context.settingsDataStore.edit { it[showAdultKey] = enabled }
+    }
+
+    /** Alias matching the explicit preference name used by Settings/backup callers. */
+    suspend fun setAllowAdultContent(enabled: Boolean) = setShowAdultContent(enabled)
+
+    suspend fun setHomeCatalogVisible(key: String, visible: Boolean) {
+        context.settingsDataStore.edit { values ->
+            val current = values[hiddenHomeCatalogsKey]?.toMutableSet() ?: mutableSetOf()
+            if (visible) current.remove(key) else current.add(key)
+            values[hiddenHomeCatalogsKey] = current
+        }
+    }
+
+    suspend fun setHiddenHomeCatalogs(keys: Set<String>) {
+        context.settingsDataStore.edit { values ->
+            if (keys.isEmpty()) values.remove(hiddenHomeCatalogsKey)
+            else values[hiddenHomeCatalogsKey] = keys
+        }
+    }
+
+    suspend fun resetHomeCatalogVisibility() {
+        context.settingsDataStore.edit { values ->
+            values.remove(hiddenHomeCatalogsKey)
+        }
     }
 
     suspend fun setVideoOrientation(mode: OrientationMode) {

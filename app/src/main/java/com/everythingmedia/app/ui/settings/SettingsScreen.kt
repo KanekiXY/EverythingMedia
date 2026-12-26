@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -34,6 +35,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val wifiOnly by viewModel.wifiOnlyDownloads.collectAsStateWithLifecycle()
     val showAdult by viewModel.showAdultContent.collectAsStateWithLifecycle()
+    val homeCatalogGroups by viewModel.homeCatalogGroups.collectAsStateWithLifecycle()
     val videoOrientation by viewModel.videoOrientation.collectAsStateWithLifecycle()
     val skipIntroConfig by viewModel.skipIntroConfig.collectAsStateWithLifecycle()
     val openSubtitlesConfigured by viewModel.openSubtitlesKeyConfigured.collectAsStateWithLifecycle()
@@ -98,11 +100,73 @@ fun SettingsScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
             ListItem(
                 headlineContent = { Text("NSFW / Adult Content") },
-                supportingContent = { Text("Show adult addons, catalogs and search results") },
+                supportingContent = { Text("Show adult addons, catalogs, Home rows and search results") },
                 trailingContent = {
                     Switch(checked = showAdult, onCheckedChange = viewModel::setShowAdultContent)
                 },
             )
+        }
+
+        SettingsSectionHeader("Home Catalogs")
+        SettingsCard {
+            ListItem(
+                headlineContent = { Text("Manage Catalogs") },
+                supportingContent = { Text("Choose which addon catalogs appear as rows on Home") },
+                trailingContent = {
+                    TextButton(
+                        onClick = viewModel::resetHomeCatalogs,
+                        enabled = homeCatalogGroups.any { group -> group.catalogs.any { !it.visible } },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) { Text("Reset to all") }
+                },
+            )
+            if (homeCatalogGroups.isEmpty()) {
+                Text(
+                    "Install an addon to see its Home catalogs here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                )
+            } else {
+                homeCatalogGroups.forEach { group ->
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                group.addonName,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (group.addonIsAdult) {
+                                CatalogTypeBadge(type = "ADULT", isAdult = true)
+                            }
+                        }
+                        group.catalogs.forEach { catalog ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    catalog.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                CatalogTypeBadge(type = catalog.type, isAdult = catalog.isAdult)
+                                Spacer(Modifier.width(8.dp))
+                                Switch(
+                                    checked = catalog.visible,
+                                    onCheckedChange = { viewModel.setHomeCatalogVisible(catalog.key, it) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         SettingsSectionHeader("Downloads")
@@ -437,6 +501,29 @@ private fun SkipIntroWindowEditor(
                 color = MaterialTheme.colorScheme.error,
             )
         }
+    }
+}
+
+@Composable
+private fun CatalogTypeBadge(type: String, isAdult: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (isAdult) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer
+        },
+        contentColor = if (isAdult) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        },
+    ) {
+        Text(
+            text = type.uppercase(),
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
     }
 }
 

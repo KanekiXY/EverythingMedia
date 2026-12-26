@@ -35,11 +35,25 @@ data class MediaItem(
     val year: Int? = null,
     val runtime: String? = null,
     val genres: List<String> = emptyList(),
+    /** All classifications this title matches (e.g. a series that is also anime). */
+    val types: Set<MediaType> = setOf(type),
+    /** True when the addon/catalog/item declares adult/NSFW content. */
+    val isAdult: Boolean = false,
     val rating: Double? = null,
     val imdbId: String? = null,
     val providerId: String = "",
     val providerName: String = "",
-)
+) {
+    val allTypes: Set<MediaType>
+        get() = buildSet {
+            addAll(types)
+            add(type)
+            if (isAdult) add(MediaType.ADULT)
+        }
+
+    val isAdultContent: Boolean
+        get() = isAdult || type == MediaType.ADULT || MediaType.ADULT in allTypes
+}
 
 @Immutable
 data class MediaMeta(
@@ -116,6 +130,8 @@ data class Catalog(
     val type: String,
     val extra: List<CatalogExtra> = emptyList(),
     val addonId: String = "",
+    val genres: List<String> = emptyList(),
+    val isAdult: Boolean = false,
 )
 
 data class CatalogExtra(
@@ -148,6 +164,8 @@ data class CachedCatalogRow(
     val title: String,
     val providerName: String = "",
     val catalogName: String = "",
+    val catalogGenres: List<String> = emptyList(),
+    val catalogIsAdult: Boolean = false,
     val items: List<MediaItem> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis(),
 )
@@ -199,7 +217,17 @@ object StremioResourceSerializer : KSerializer<StremioResource> {
         val element = jsonDecoder.decodeJsonElement()
         return when (element) {
             is JsonPrimitive -> StremioResource(name = element.contentOrNull.orEmpty())
-            is JsonObject -> jsonDecoder.json.decodeFromJsonElement(StremioResource.serializer(), element)
+            is JsonObject -> {
+                val surrogate = jsonDecoder.json.decodeFromJsonElement(
+                    StremioResourceSurrogate.serializer(),
+                    element,
+                )
+                StremioResource(
+                    name = surrogate.name,
+                    types = surrogate.types,
+                    idPrefixes = surrogate.idPrefixes,
+                )
+            }
             else -> StremioResource(name = "")
         }
     }
@@ -210,9 +238,11 @@ data class StremioCatalog(
     val type: String = "movie",
     val id: String = "",
     val name: String? = null,
+    val genres: List<String> = emptyList(),
     val extra: List<StremioCatalogExtra> = emptyList(),
     val extraSupported: List<String> = emptyList(),
     val extraRequired: List<String> = emptyList(),
+    val behaviorHints: StremioBehaviorHints? = null,
 )
 
 @Serializable
@@ -253,6 +283,7 @@ data class StremioMeta(
     val videos: List<StremioVideo>? = null,
     val cast: List<String>? = null,
     val director: List<String>? = null,
+    val behaviorHints: StremioBehaviorHints? = null,
 )
 
 @Serializable
@@ -374,6 +405,9 @@ data class StremioMetaItem(
     val releaseInfo: String? = null,
     val released: String? = null,
     val imdbRating: String? = null,
+    val genres: List<String>? = null,
+    val tags: List<String>? = null,
+    val behaviorHints: StremioBehaviorHints? = null,
 )
 
 @Serializable

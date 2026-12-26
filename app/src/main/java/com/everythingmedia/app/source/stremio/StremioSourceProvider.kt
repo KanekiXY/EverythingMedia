@@ -30,6 +30,7 @@ class StremioSourceProvider(
     override val isAdult: Boolean = false,
     private val client: HttpClient,
     private val json: Json,
+    private val cachedManifestJson: String = "",
 ) : SourceProvider {
 
     @Volatile
@@ -40,6 +41,15 @@ class StremioSourceProvider(
         manifest?.let { return it }
         return manifestMutex.withLock {
             manifest?.let { return@withLock it }
+            if (cachedManifestJson.isNotBlank()) {
+                try {
+                    return@withLock json.decodeFromString<StremioManifest>(cachedManifestJson).also {
+                        manifest = it
+                    }
+                } catch (_: Exception) {
+                    // Fall through to a network refresh if the cached snapshot is corrupt.
+                }
+            }
             val url = manifestUrl.ifBlank { throw IOException("Missing manifest URL") }
             val resp = client.get(url) {
                 header("User-Agent", USER_AGENT)
@@ -65,7 +75,7 @@ class StremioSourceProvider(
             val m = loadManifest()
             m.resources.any { r ->
                 r.name.equals(name, ignoreCase = true) &&
-                    (type == null || r.types.isEmpty() || r.types.any { it.equals(type, ignoreCase = true) })
+                    (type == null || r.types.isEmpty() || MediaTypeNormalizer.resourceTypesMatch(r.types, type))
             }
         } catch (e: CancellationException) {
             throw e
@@ -76,6 +86,7 @@ class StremioSourceProvider(
 
     override suspend fun getCatalogs(): List<Catalog> {
         val m = loadManifest()
+        val manifestAdult = m.behaviorHints?.adult == true || isAdult
         return m.catalogs.map { c ->
             val declared = c.extra.map { it.name.lowercase() }.toSet()
             val legacyExtras = (c.extraSupported + c.extraRequired)
@@ -98,13 +109,17 @@ class StremioSourceProvider(
                     CatalogExtra(it.name, it.isRequired, it.options ?: emptyList())
                 },
                 addonId = id,
+                genres = c.genres,
+                isAdult = manifestAdult ||
+                    c.behaviorHints?.adult == true ||
+                    MediaTypeNormalizer.isAdultType(c.type),
             )
         }
     }
 
     override suspend fun getCatalogItems(catalog: Catalog, extras: Map<String, String>): List<MediaItem> {
         val parsed = requestCatalog(catalog, extras)
-        return parsed.metas.mapNotNull { it.toMediaItem(id, name, catalog.type) }
+        return parsed.metas.mapNotNull { StremioMediaMapper.toMediaItem(it, id, name, catalog) }
     }
 
     private fun buildCatalogUrl(catalog: Catalog, extras: Map<String, String>): String {
@@ -178,7 +193,7 @@ class StremioSourceProvider(
             }
             if (!resp.status.isSuccess()) return null
             val parsed = json.decodeFromString<StremioMetaResponse>(stripBom(resp.body<String>()))
-            parsed.meta?.toMediaMeta()
+            parsed.meta?.let { StremioMediaMapper.toMediaMeta(it) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -235,7 +250,7 @@ class StremioSourceProvider(
             return emptyList()
         }
         val searchable = catalogs.filter { catalog ->
-            catalogMatchesType(catalog.type, type) &&
+            catalogMatchesType(catalog, type) &&
                 catalog.extra.any { it.name.equals("search", ignoreCase = true) }
         }
         if (BuildConfig.DEBUG && searchable.isEmpty()) {
@@ -262,13 +277,17 @@ class StremioSourceProvider(
         }
     }
 
-    private fun catalogMatchesType(catalogType: String, requestedType: String?): Boolean {
-        if (requestedType.isNullOrBlank()) return true
-        val catalog = catalogType.lowercase()
-        val requested = requestedType.lowercase()
-        if (catalog == requested) return true
-        return requested in ADULT_TYPE_ALIASES && catalog in ADULT_TYPE_ALIASES
-    }
+    private fun catalogMatchesType(catalog: Catalog, requestedType: String?): Boolean =
+        MediaTypeNormalizer.catalogMatchesType(
+            catalogType = catalog.type,
+            requestedType = requestedType,
+            catalogName = catalog.name,
+            catalogId = catalog.id,
+            genres = catalog.genres,
+            addonId = id,
+            addonName = name,
+            isAdult = catalog.isAdult,
+        )
 
     override suspend fun healthCheck(): Boolean {
         return try {
@@ -279,67 +298,6 @@ class StremioSourceProvider(
         } catch (_: Exception) {
             false
         }
-    }
-
-    private fun StremioMetaItem.toMediaItem(
-        providerId: String,
-        providerName: String,
-        fallbackType: String? = null,
-    ): MediaItem? {
-        val itemId = id?.takeIf { it.isNotBlank() } ?: return null
-        val itemName = name?.takeIf { it.isNotBlank() } ?: return null
-        val mediaType = stremioTypeToMediaType(type ?: fallbackType)
-        return MediaItem(
-            id = itemId,
-            type = mediaType,
-            name = itemName,
-            poster = poster,
-            background = background,
-            logo = logo,
-            description = description,
-            year = parseYear(year, releaseInfo, released),
-            rating = imdbRating?.toDoubleOrNull(),
-            providerId = providerId,
-            providerName = providerName,
-        )
-    }
-
-    private fun StremioMeta.toMediaMeta(): MediaMeta? {
-        val metaId = id?.takeIf { it.isNotBlank() } ?: return null
-        val metaName = name?.takeIf { it.isNotBlank() } ?: return null
-        val mediaType = stremioTypeToMediaType(type)
-        return MediaMeta(
-            id = metaId,
-            type = mediaType,
-            name = metaName,
-            poster = poster,
-            background = background,
-            description = description,
-            year = parseYear(year, releaseInfo, released),
-            runtime = runtime,
-            genres = genres ?: emptyList(),
-            rating = imdbRating?.toDoubleOrNull(),
-            videos = videos?.mapNotNull { v ->
-                val vid = v.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val vtitle = v.title?.takeIf { it.isNotBlank() } ?: "Episode"
-                val parsedSeasonEpisode = parseSeasonEpisode(vid)
-                Episode(
-                    id = vid,
-                    title = vtitle,
-                    season = v.season ?: parsedSeasonEpisode?.first,
-                    episode = v.episode ?: parsedSeasonEpisode?.second,
-                    overview = v.overview,
-                    thumbnail = v.thumbnail,
-                    released = v.released,
-                    runtime = v.runtime,
-                    introStartMs = v.introStartMs,
-                    introEndMs = v.introEndMs,
-                    outroStartMs = v.outroStartMs,
-                )
-            } ?: emptyList(),
-            cast = cast ?: emptyList(),
-            director = director ?: emptyList(),
-        )
     }
 
     private fun StremioStream.toStreamLink(
@@ -385,21 +343,6 @@ class StremioSourceProvider(
 
     private fun stripBom(text: String): String =
         if (text.startsWith("\uFEFF")) text.substring(1) else text
-
-    private fun parseYear(vararg candidates: String?): Int? {
-        candidates.forEach { raw ->
-            val match = raw?.let { YEAR_REGEX.find(it) } ?: return@forEach
-            return match.value.toIntOrNull()
-        }
-        return null
-    }
-
-    private fun parseSeasonEpisode(videoId: String): Pair<Int, Int>? {
-        val match = SEASON_EPISODE_REGEX.find(videoId) ?: return null
-        val season = match.groupValues[1].toIntOrNull() ?: return null
-        val episode = match.groupValues[2].toIntOrNull() ?: return null
-        return season to episode
-    }
 
     private fun containsToken(text: String, tokens: List<String>): Boolean {
         return tokens.any { token ->
@@ -479,23 +422,10 @@ class StremioSourceProvider(
         return null
     }
 
-    private fun stremioTypeToMediaType(type: String?): MediaType = when (type?.lowercase()) {
-        "movie" -> MediaType.MOVIE
-        "series" -> MediaType.SERIES
-        "anime" -> MediaType.ANIME
-        "adult", "xxx", "nsfw", "porn" -> MediaType.ADULT
-        "tv", "channel" -> MediaType.TV
-        else -> MediaType.OTHER
-    }
-
     private data class LanguagePattern(val code: String, val regexes: List<Regex>)
 
     companion object {
         private const val USER_AGENT = "EverythingMedia/1.0 (Android)"
-        private val ADULT_TYPE_ALIASES = setOf("adult", "xxx", "nsfw", "porn")
-
-        private val YEAR_REGEX = Regex("(?:19|20)\\d{2}")
-        private val SEASON_EPISODE_REGEX = Regex(":(\\d+):(\\d+)$")
         private val SIZE_REGEX = Regex(
             "(\\d+(?:[.,]\\d+)?)\\s*(TB|TIB|GB|GIB|MB|MIB|KB|KIB)",
             RegexOption.IGNORE_CASE,
@@ -570,6 +500,7 @@ class StremioSourceProvider(
                 isAdult = addon.isAdult,
                 client = client,
                 json = json,
+                cachedManifestJson = addon.manifestJson,
             )
     }
 }

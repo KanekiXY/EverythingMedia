@@ -4,9 +4,10 @@ import com.everythingmedia.app.BuildConfig
 import com.everythingmedia.app.data.local.db.AddonDao
 import com.everythingmedia.app.data.local.db.AddonEntity
 import com.everythingmedia.app.data.local.db.CatalogCacheDao
+import com.everythingmedia.app.domain.model.AddonPreset
 import com.everythingmedia.app.domain.model.AddonStatus
-import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.domain.model.StremioManifest
+import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.source.SourceManager
 import com.everythingmedia.app.source.stremio.StremioSourceProvider
 import com.everythingmedia.app.util.await
@@ -25,8 +26,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import timber.log.Timber
@@ -71,56 +72,39 @@ class AddonRepository @Inject constructor(
         }
     }
 
-    suspend fun addAddon(rawUrl: String): AddonEntity? {
-        val normalized = try {
-            normalizeUrl(rawUrl)
-        } catch (_: Exception) {
-            return null
+    private val installer: AddonInstaller by lazy {
+        AddonInstaller(addonDao, json) { manifestUrl -> fetchManifest(manifestUrl) }
+    }
+
+    suspend fun addAddon(rawUrl: String): AddonEntity? = addAddonDetailed(rawUrl).addon
+
+    /** Same validation/error path as custom URLs; presets may force the adult flag on. */
+    suspend fun installPreset(preset: AddonPreset): AddonInstallResult =
+        addAddonInternal(preset.transportUrl, adultOverride = preset.isAdult)
+
+    suspend fun addAddonDetailed(rawUrl: String): AddonInstallResult =
+        addAddonInternal(rawUrl, adultOverride = false)
+
+    private suspend fun addAddonInternal(rawUrl: String, adultOverride: Boolean): AddonInstallResult {
+        val result = withContext(Dispatchers.IO) {
+            installer.install(rawUrl, adultOverride)
         }
-        val (manifestUrl, baseUrl) = normalized
-        return withContext(Dispatchers.IO) {
-            val fetched = fetchManifest(manifestUrl)
-            val manifest = fetched.manifest
-            if (manifest != null) {
-                val entity = AddonEntity(
-                    id = baseUrl,
-                    name = manifest.name.ifBlank { "Addon" },
-                    manifestUrl = manifestUrl,
-                    baseUrl = baseUrl,
-                    version = manifest.version,
-                    isEnabled = true,
-                    isAdult = manifestIsAdult(manifest),
-                    priority = 0,
+        val addon = result.addon
+        if (result.manifest != null && result.errorMessage == null && addon != null) {
+            _statuses.update { it + (addon.id to AddonManifestInfo.statusFor(result.manifest)) }
+        } else if (addon != null) {
+            val message = result.errorMessage ?: "Could not load addon manifest"
+            if (BuildConfig.DEBUG) {
+                Timber.w(
+                    "addAddon failed URL=%s error=%s",
+                    addon.manifestUrl, message,
                 )
-                addonDao.insert(entity)
-                _statuses.update { it + (entity.id to statusFor(manifest)) }
-                entity
-            } else {
-                val message = fetched.errorMessage ?: "Could not load addon manifest"
-                if (BuildConfig.DEBUG) {
-                    Timber.w(
-                        "addAddon failed HTTP=%d encoding=%s url=%s",
-                        fetched.httpStatus, fetched.contentEncoding, manifestUrl,
-                    )
-                }
-                val entity = AddonEntity(
-                    id = baseUrl,
-                    name = baseUrl.toHttpUrlOrNull()?.host ?: "Addon",
-                    manifestUrl = manifestUrl,
-                    baseUrl = baseUrl,
-                    isEnabled = false,
-                    priority = 0,
-                )
-                addonDao.insert(entity)
-                _statuses.update {
-                    it + (entity.id to AddonStatus(
-                        label = message,
-                        error = message,
-                    ))
-                }
-                entity
+            }
+            _statuses.update {
+                it + (addon.id to AddonStatus(label = message, error = message))
             }
         }
+        return result
     }
 
     fun removeAddon(id: String) = scope.launch {
@@ -142,13 +126,24 @@ class AddonRepository @Inject constructor(
             val fetched = fetchManifest(addon.manifestUrl)
             val manifest = fetched.manifest
             if (manifest != null) {
-                _statuses.update { it + (addon.id to statusFor(manifest)) }
+                val updated = addon.copy(
+                    name = manifest.name.ifBlank { addon.name },
+                    version = manifest.version,
+                    // Preserve an explicit preset/custom adult classification when the
+                    // manifest itself omits behaviorHints.adult (e.g. OnlyPorn).
+                    isAdult = addon.isAdult || AddonManifestInfo.isAdult(manifest),
+                    manifestJson = json.encodeToString(manifest),
+                )
+                _statuses.update { it + (addon.id to AddonManifestInfo.statusFor(manifest)) }
+                if (updated != addon) {
+                    addonDao.update(updated)
+                }
             } else {
                 val message = fetched.errorMessage ?: "Could not load addon manifest"
                 if (BuildConfig.DEBUG) {
                     Timber.w(
-                        "inspect failed HTTP=%d encoding=%s url=%s",
-                        fetched.httpStatus, fetched.contentEncoding, addon.manifestUrl,
+                        "inspect failed URL=%s error=%s",
+                        addon.manifestUrl, message,
                     )
                 }
                 _statuses.update {
@@ -161,27 +156,7 @@ class AddonRepository @Inject constructor(
         }
     }
 
-    private fun manifestIsAdult(manifest: StremioManifest): Boolean =
-        manifest.behaviorHints?.adult == true ||
-            manifest.catalogs.any { it.type.trim().lowercase() in ADULT_CATALOG_TYPES }
-
-    private fun statusFor(manifest: StremioManifest): AddonStatus {
-        val resources = manifest.resources.map { it.name }.distinct()
-        val count = manifest.catalogs.size
-        val label = when {
-            count > 0 -> "Connected \u00b7 $count catalogs"
-            resources.contains("stream") -> "Stream provider only"
-            else -> "Connected"
-        }
-        return AddonStatus(
-            label = label,
-            catalogCount = count,
-            hasStreams = resources.contains("stream"),
-            hasMeta = resources.contains("meta"),
-        )
-    }
-
-    private suspend fun fetchManifest(manifestUrl: String): ManifestFetch {
+    private suspend fun fetchManifest(manifestUrl: String): ManifestFetchResult {
         return try {
             val request = Request.Builder()
                 .url(manifestUrl)
@@ -191,7 +166,7 @@ class AddonRepository @Inject constructor(
                 val status = response.code
                 val encoding = response.header("Content-Encoding")
                 if (!response.isSuccessful) {
-                    return ManifestFetch(
+                    return ManifestFetchResult(
                         manifest = null,
                         httpStatus = status,
                         contentEncoding = encoding,
@@ -202,9 +177,9 @@ class AddonRepository @Inject constructor(
                 val body = stripBom(raw)
                 try {
                     val manifest = json.decodeFromString<StremioManifest>(body)
-                    ManifestFetch(manifest, status, encoding, null)
+                    ManifestFetchResult(manifest, status, encoding, null)
                 } catch (_: Exception) {
-                    ManifestFetch(
+                    ManifestFetchResult(
                         manifest = null,
                         httpStatus = status,
                         contentEncoding = encoding,
@@ -215,7 +190,7 @@ class AddonRepository @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            ManifestFetch(
+            ManifestFetchResult(
                 manifest = null,
                 httpStatus = 0,
                 contentEncoding = null,
@@ -224,37 +199,10 @@ class AddonRepository @Inject constructor(
         }
     }
 
-    fun normalizeUrl(rawUrl: String): Pair<String, String> {
-        var clean = rawUrl.trim()
-        if (clean.isEmpty()) throw IllegalArgumentException("Addon URL is empty")
-        clean = clean.trimEnd('/')
-        val lower = clean.lowercase()
-        val manifestSuffix = "/manifest.json"
-        val base = when {
-            lower.endsWith(manifestSuffix) -> clean.substring(0, clean.length - manifestSuffix.length).trimEnd('/')
-            lower.endsWith("manifest.json") -> clean.substring(0, clean.length - "manifest.json".length).trimEnd('/')
-            else -> clean
-        }
-        if (base.isBlank()) throw IllegalArgumentException("Invalid addon URL")
-        val parsedBase = base.toHttpUrlOrNull() ?: throw IllegalArgumentException("Addon URL must be http(s)")
-        if (parsedBase.host.isBlank()) throw IllegalArgumentException("Invalid addon URL")
-        val canonicalBase = parsedBase.toString().trimEnd('/')
-        val canonicalManifest = "$canonicalBase/manifest.json"
-        return canonicalManifest to canonicalBase
-    }
+    fun normalizeUrl(rawUrl: String): Pair<String, String> = AddonUrls.normalize(rawUrl)
 
     private fun stripBom(text: String): String {
         return if (text.startsWith("\uFEFF")) text.substring(1) else text
     }
 
-    private data class ManifestFetch(
-        val manifest: StremioManifest?,
-        val httpStatus: Int,
-        val contentEncoding: String?,
-        val errorMessage: String?,
-    )
-
-    companion object {
-        private val ADULT_CATALOG_TYPES = setOf("adult", "xxx", "nsfw", "porn")
-    }
 }
