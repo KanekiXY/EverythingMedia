@@ -47,6 +47,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.player.PlayerPayload
 import com.everythingmedia.app.player.PlayerPayloadCodec
 import com.everythingmedia.app.player.PlayerScreen
@@ -155,13 +156,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sanitizeType(raw: String): String? {
-        val value = raw.trim().lowercase()
-        return value.takeIf { SAFE_TYPE_REGEX.matches(it) }
+        val value = raw.trim()
+        if (!SAFE_TYPE_REGEX.matches(value)) return null
+        // Preserve custom addon types such as `Porn` while normalizing legacy enum names
+        // (`MOVIE`) to their Stremio lowercase form.
+        return MediaTypeNormalizer.routeType(value)
     }
 
     private companion object {
         val CONTROL_CHARS_REGEX = Regex("[\\p{Cntrl}]")
-        val SAFE_TYPE_REGEX = Regex("[a-z0-9_-]{1,32}")
+        val SAFE_TYPE_REGEX = Regex("[A-Za-z0-9][A-Za-z0-9_.+-]{0,31}")
     }
 }
 

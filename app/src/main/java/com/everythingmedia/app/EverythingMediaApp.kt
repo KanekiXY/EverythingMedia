@@ -18,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
+import timber.log.Timber
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -54,7 +55,8 @@ class EverythingMediaApp : Application(), Configuration.Provider, SingletonImage
         startupScope.launch {
             try {
                 addonRepository.get()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Addon repository startup initialization failed reason=%s", e.message)
             }
         }
     }

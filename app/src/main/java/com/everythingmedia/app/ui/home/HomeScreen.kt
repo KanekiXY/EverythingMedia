@@ -69,6 +69,7 @@ import androidx.navigation.NavController
 import coil3.compose.AsyncImage
 import com.everythingmedia.app.data.local.db.WatchProgressEntity
 import com.everythingmedia.app.domain.model.MediaItem
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.CatalogRow
 import com.everythingmedia.app.ui.addons.AddonsViewModel
 import com.everythingmedia.app.ui.theme.Obsidian
@@ -196,7 +197,7 @@ fun HomeScreen(navController: NavController, viewModel: HomeViewModel = hiltView
             item {
                 HeroBanner(
                     item = hero,
-                    onPlay = { navController.navigate(detailRoute(hero.type.name, hero.id, hero.providerId)) },
+                    onPlay = { navController.navigate(detailRoute(hero.requestType, hero.id, hero.providerId)) },
                     onLibrary = { viewModel.addToLibrary(hero) },
                 )
             }
@@ -224,7 +225,7 @@ fun HomeScreen(navController: NavController, viewModel: HomeViewModel = hiltView
                         ContinueWatchingCard(progress) {
                             navController.navigate(
                                 detailRoute(
-                                    type = progress.mediaType,
+                                    type = progress.rawType.ifBlank { progress.mediaType },
                                     mediaId = progress.mediaId,
                                     providerId = progress.providerId,
                                     episodeId = progress.episodeId,
@@ -254,7 +255,7 @@ fun HomeScreen(navController: NavController, viewModel: HomeViewModel = hiltView
                 ) {
                     items(row.items, key = { "${it.type}:${it.id}:${it.providerId}" }, contentType = { "poster" }) { media ->
                         PosterCard(media) {
-                            navController.navigate(detailRoute(media.type.name, media.id, media.providerId))
+                            navController.navigate(detailRoute(media.requestType, media.id, media.providerId))
                         }
                     }
                 }
@@ -273,7 +274,7 @@ private fun detailRoute(
     providerId: String?,
     episodeId: String? = null,
 ): String {
-    val normalizedType = type.lowercase().ifBlank { "movie" }
+    val normalizedType = MediaTypeNormalizer.routeType(type)
     val base = "detail/${Uri.encode(normalizedType)}/${Uri.encode(mediaId)}"
     val params = buildList {
         if (!providerId.isNullOrBlank()) add("providerId=${Uri.encode(providerId)}")

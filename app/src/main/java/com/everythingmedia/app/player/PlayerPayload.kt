@@ -28,6 +28,10 @@ data class PlayerPayload(
     val mediaId: String? = null,
     val episodeId: String? = null,
     val mediaType: String? = null,
+    /** Exact addon/catalog type (`Porn`, `movie`, `series`, ...) for meta/stream lookups. */
+    val rawType: String? = null,
+    /** True when the stream came from an adult/NSFW item/source. */
+    val isAdult: Boolean = false,
     val genres: List<String> = emptyList(),
     val poster: String? = null,
     val providerId: String? = null,
@@ -104,7 +108,8 @@ object PlayerPayloadCodec {
         return try {
             val bytes = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
             json.decodeFromString<PlayerPayload>(String(bytes, Charsets.UTF_8))
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            timber.log.Timber.w(e, "PlayerPayload decode failed reason=%s", e.message)
             null
         }
     }

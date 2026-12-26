@@ -56,6 +56,7 @@ object SearchResultPolicy {
             imdbId = base.imdbId?.takeIf { it.isNotBlank() } ?: other.imdbId,
             providerId = base.providerId.ifBlank { other.providerId },
             providerName = base.providerName.ifBlank { other.providerName },
+            rawType = base.rawType.ifBlank { other.rawType },
         )
     }
 
@@ -93,4 +94,18 @@ object SearchResultPolicy {
             (if (item.description.isNullOrBlank()) 0 else 1) +
             (if (item.genres.isNotEmpty()) 1 else 0) +
             (if (item.rating != null) 1 else 0)
+}
+
+/**
+ * Single source of truth for applying the persistent `adultContentEnabled` preference to
+ * presentation data. Callers must feed this from SettingsRepository rather than hardcoding.
+ */
+object AdultContentPolicy {
+    fun isAdultStored(mediaType: String?, isAdult: Boolean): Boolean =
+        isAdult ||
+            MediaTypeNormalizer.isAdultType(mediaType) ||
+            mediaType?.trim()?.equals("adult", ignoreCase = true) == true
+
+    fun filterItems(items: List<MediaItem>, adultContentEnabled: Boolean): List<MediaItem> =
+        if (adultContentEnabled) items else items.filterNot { it.isAdultContent }
 }

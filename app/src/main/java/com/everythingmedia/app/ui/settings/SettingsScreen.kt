@@ -34,7 +34,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val wifiOnly by viewModel.wifiOnlyDownloads.collectAsStateWithLifecycle()
-    val showAdult by viewModel.showAdultContent.collectAsStateWithLifecycle()
+    val showAdult by viewModel.adultContentEnabled.collectAsStateWithLifecycle()
     val homeCatalogGroups by viewModel.homeCatalogGroups.collectAsStateWithLifecycle()
     val videoOrientation by viewModel.videoOrientation.collectAsStateWithLifecycle()
     val skipIntroConfig by viewModel.skipIntroConfig.collectAsStateWithLifecycle()
@@ -100,9 +100,9 @@ fun SettingsScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
             ListItem(
                 headlineContent = { Text("NSFW / Adult Content") },
-                supportingContent = { Text("Show adult addons, catalogs, Home rows and search results") },
+                supportingContent = { Text("Show adult addons, catalogs, Home rows, search results and library. Applies immediately.") },
                 trailingContent = {
-                    Switch(checked = showAdult, onCheckedChange = viewModel::setShowAdultContent)
+                    Switch(checked = showAdult, onCheckedChange = viewModel::setAdultContentEnabled)
                 },
             )
         }

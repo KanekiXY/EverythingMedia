@@ -6,15 +6,19 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.everythingmedia.app.data.local.db.DownloadEntity
+import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.data.repository.DownloadRepository
+import com.everythingmedia.app.domain.model.AdultContentPolicy
 import com.everythingmedia.app.download.DownloadStorage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import timber.log.Timber
 import javax.inject.Inject
 
 /** Playable location for a completed download: a FileProvider URI or a SAF document URI. */
@@ -27,9 +31,19 @@ data class ResolvedDownload(
 class DownloadsViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context,
     private val repo: DownloadRepository,
+    settingsRepository: SettingsRepository,
 ) : ViewModel() {
-    val downloads: StateFlow<List<DownloadEntity>> = repo.getAll()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val downloads: StateFlow<List<DownloadEntity>> = combine(
+        repo.getAll(),
+        settingsRepository.adultContentEnabled,
+    ) { items, showAdult ->
+        items.filter { item ->
+            showAdult || !AdultContentPolicy.isAdultStored(
+                item.rawType.ifBlank { item.mediaType.orEmpty() },
+                item.isAdult,
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun pause(d: DownloadEntity) = viewModelScope.launch { repo.pause(d.id) }
     fun resume(d: DownloadEntity) = viewModelScope.launch { repo.resume(d) }
@@ -60,7 +74,8 @@ class DownloadsViewModel @Inject constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Download resolve playback failed id=%s reason=%s", d.id, e.message)
                 null
             }
             onResult(resolved)

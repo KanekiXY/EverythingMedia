@@ -12,6 +12,7 @@ import com.everythingmedia.app.data.repository.DownloadRepository
 import com.everythingmedia.app.domain.model.Episode
 import com.everythingmedia.app.domain.model.EpisodeOrdering
 import com.everythingmedia.app.domain.model.MediaMeta
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.SourceType
 import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.download.DownloadStorage
@@ -30,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import timber.log.Timber
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -54,6 +56,9 @@ class DetailViewModel @Inject constructor(
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    private val _isStreamsLoading = MutableStateFlow(false)
+    val isStreamsLoading: StateFlow<Boolean> = _isStreamsLoading.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
@@ -71,13 +76,14 @@ class DetailViewModel @Inject constructor(
     private val streamCache = ConcurrentHashMap<String, List<StreamLink>>()
 
     fun load(type: String, id: String, providerId: String = "", episodeId: String = "") {
-        this.type = type
-        this.id = id
-        this.providerId = providerId
+        this.type = type.trim()
+        this.id = id.trim()
+        this.providerId = providerId.trim()
         val requestId = ++loadRequestId
         loadJob?.cancel()
         streamsJob?.cancel()
         streamsRequestId++
+        _isStreamsLoading.value = false
         loadJob = viewModelScope.launch {
             if (requestId != loadRequestId) return@launch
             _isLoading.value = true
@@ -86,51 +92,68 @@ class DetailViewModel @Inject constructor(
             _meta.value = null
             _selectedEpisode.value = null
             try {
+                val lookupType = this@DetailViewModel.type
+                val lookupId = this@DetailViewModel.id
                 val providers = try {
-                    val withMeta = withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
-                        sourceManager.getProvidersWithResource("meta", type)
-                    } ?: emptyList()
-                    val candidates = withMeta.ifEmpty { sourceManager.getEnabled() }
-                    if (providerId.isNotBlank()) {
-                        candidates.sortedBy { if (it.id == providerId) 0 else 1 }
-                    } else {
-                        candidates
+                    withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
+                        sourceManager.getProvidersFor("meta", lookupType, lookupId, providerId)
+                    } ?: run {
+                        Timber.w(
+                            "Detail meta provider lookup timeout type=%s id=%s providerId=%s",
+                            lookupType, lookupId, providerId,
+                        )
+                        sourceManager.getEnabled()
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Timber.w(
+                        e,
+                        "Detail meta provider lookup failed type=%s id=%s reason=%s",
+                        lookupType, lookupId, e.message,
+                    )
                     sourceManager.getEnabled()
                 }
                 // Query candidate meta providers concurrently and return as soon as the first
                 // one yields metadata, bounded by one shared deadline. This removes the old
                 // sequential waterfall where a slow/failing addon delayed every later provider.
-                val fetched = fetchMetaConcurrently(providers, type, id)
+                val fetched = fetchMetaConcurrently(providers, lookupType, lookupId)
                 if (requestId != loadRequestId) return@launch
-                val found = fetched?.first
+                val found = fetched?.first?.let { meta ->
+                    meta.copy(
+                        isAdult = meta.isAdult || MediaTypeNormalizer.isAdultType(lookupType),
+                    )
+                }
                 val foundProvider = fetched?.second?.id ?: providerId
                 this@DetailViewModel.providerId = foundProvider
                 _meta.value = found
                 if (found == null) {
-                    _error.value = "Metadata not found"
+                    Timber.d(
+                        "Detail meta not found type=%s id=%s providerId=%s providers=%s",
+                        lookupType, lookupId, foundProvider,
+                        providers.joinToString(",") { it.name },
+                    )
                     _selectedEpisode.value = null
                 } else {
                     _selectedEpisode.value = found.videos.firstOrNull {
                         episodeId.isNotBlank() && it.id == episodeId
                     } ?: EpisodeOrdering.firstEpisode(found.videos)
                 }
+                // Some custom-id adult addons only implement /stream for an id even when /meta
+                // is missing; always try streams so the detail screen can degrade gracefully.
+                loadStreams()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                Timber.w(e, "Detail load failed type=%s id=%s reason=%s", type, id, e.message)
                 if (requestId == loadRequestId) {
                     _error.value = e.message ?: "Failed to load details"
+                    _isStreamsLoading.value = false
                 }
             } finally {
                 if (requestId == loadRequestId) {
                     _isLoading.value = false
                 }
-            }
-            if (requestId == loadRequestId && _meta.value != null) {
-                loadStreams()
             }
         }
     }
@@ -152,10 +175,22 @@ class DetailViewModel @Inject constructor(
                             val meta = try {
                                 withTimeoutOrNull(META_TIMEOUT_MS) {
                                     sourceManager.getMeta(provider, type, id)
+                                }.also { timedOut ->
+                                    if (timedOut == null) {
+                                        Timber.w(
+                                            "Detail meta timeout addon=%s id=%s type=%s mediaId=%s timeoutMs=%d",
+                                            provider.name, provider.id, type, id, META_TIMEOUT_MS,
+                                        )
+                                    }
                                 }
                             } catch (e: CancellationException) {
                                 throw e
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                Timber.w(
+                                    e,
+                                    "Detail meta provider failed addon=%s type=%s mediaId=%s reason=%s",
+                                    provider.name, type, id, e.message,
+                                )
                                 null
                             }
                             if (meta != null) {
@@ -176,7 +211,8 @@ class DetailViewModel @Inject constructor(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(e, "Detail meta aggregation failed type=%s mediaId=%s reason=%s", type, id, e.message)
             null
         }
     }
@@ -198,24 +234,31 @@ class DetailViewModel @Inject constructor(
         val cacheKey = "$currentType|$currentId|$currentProviderId|$streamId"
         streamCache[cacheKey]?.let { cached ->
             _streams.value = cached
+            _isStreamsLoading.value = false
             return
         }
         _streams.value = emptyList()
+        _isStreamsLoading.value = true
         streamsJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val providers = try {
-                    val withStreams = withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
-                        sourceManager.getProvidersWithResource("stream", currentType)
-                    } ?: emptyList()
-                    val candidates = withStreams.ifEmpty { sourceManager.getEnabled() }
-                    if (currentProviderId.isNotBlank()) {
-                        candidates.sortedBy { if (it.id == currentProviderId) 0 else 1 }
-                    } else {
-                        candidates
+                    withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
+                        sourceManager.getProvidersFor("stream", currentType, streamId, currentProviderId)
+                    } ?: run {
+                        Timber.w(
+                            "Detail stream provider lookup timeout type=%s id=%s providerId=%s",
+                            currentType, streamId, currentProviderId,
+                        )
+                        sourceManager.getEnabled()
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Timber.w(
+                        e,
+                        "Detail stream provider lookup failed type=%s id=%s reason=%s",
+                        currentType, streamId, e.message,
+                    )
                     sourceManager.getEnabled()
                 }
                 val collected = LinkedHashMap<String, StreamLink>()
@@ -226,10 +269,22 @@ class DetailViewModel @Inject constructor(
                             val result = try {
                                 withTimeoutOrNull(STREAM_TIMEOUT_MS) {
                                     sourceManager.getStreams(provider, currentType, streamId)
+                                }.also { timedOut ->
+                                    if (timedOut == null) {
+                                        Timber.w(
+                                            "Detail stream timeout addon=%s id=%s type=%s mediaId=%s timeoutMs=%d",
+                                            provider.name, provider.id, currentType, streamId, STREAM_TIMEOUT_MS,
+                                        )
+                                    }
                                 } ?: emptyList()
                             } catch (e: CancellationException) {
                                 throw e
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                Timber.w(
+                                    e,
+                                    "Detail stream provider failed addon=%s type=%s mediaId=%s reason=%s",
+                                    provider.name, currentType, streamId, e.message,
+                                )
                                 emptyList()
                             }
                             if (result.isNotEmpty() && requestId == streamsRequestId) {
@@ -240,6 +295,11 @@ class DetailViewModel @Inject constructor(
                                     collected.values.toList()
                                 }
                                 _streams.value = snapshot
+                            } else if (requestId == streamsRequestId) {
+                                Timber.d(
+                                    "Detail stream provider empty addon=%s type=%s mediaId=%s",
+                                    provider.name, currentType, streamId,
+                                )
                             }
                         }
                     }
@@ -249,12 +309,26 @@ class DetailViewModel @Inject constructor(
                     if (finalSnapshot.isNotEmpty()) {
                         streamCache[cacheKey] = finalSnapshot
                     }
+                    _streams.value = finalSnapshot
+                    _isStreamsLoading.value = false
+                    Timber.d(
+                        "Detail streams done type=%s mediaId=%s providers=%d streams=%d",
+                        currentType, streamId, providers.size, finalSnapshot.size,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (requestId == streamsRequestId && _error.value == null) {
-                    _error.value = e.message ?: "Failed to load streams"
+                Timber.w(
+                    e,
+                    "Detail streams failed type=%s mediaId=%s reason=%s",
+                    currentType, streamId, e.message,
+                )
+                if (requestId == streamsRequestId) {
+                    _isStreamsLoading.value = false
+                    if (_error.value == null) {
+                        _error.value = e.message ?: "Failed to load streams"
+                    }
                 }
             }
         }
@@ -272,11 +346,14 @@ class DetailViewModel @Inject constructor(
                         name = m.name,
                         poster = m.poster,
                         providerId = providerId,
+                        rawType = m.requestType,
+                        isAdult = m.isAdultContent,
                     )
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Library insert failed mediaId=%s reason=%s", m.id, e.message)
             }
         }
     }
@@ -292,11 +369,14 @@ class DetailViewModel @Inject constructor(
                         name = m.name,
                         poster = m.poster,
                         type = m.type.name,
+                        rawType = m.requestType,
+                        isAdult = m.isAdultContent,
                     )
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Watchlist insert failed mediaId=%s reason=%s", m.id, e.message)
             }
         }
     }
@@ -305,7 +385,10 @@ class DetailViewModel @Inject constructor(
         viewModelScope.launch {
             val url = stream.url ?: return@launch
             if (stream.sourceType == SourceType.TORRENT) return@launch
-            if (url.toHttpUrlOrNull() == null) return@launch
+            if (url.toHttpUrlOrNull() == null) {
+                Timber.w("Download skipped invalid URL mediaId=%s", _meta.value?.id ?: id)
+                return@launch
+            }
             if (DownloadStorage.isAdaptiveStream(url)) return@launch
             try {
                 val meta = _meta.value
@@ -315,6 +398,9 @@ class DetailViewModel @Inject constructor(
                     "$k:$v"
                 }
                 val downloadId = UUID.randomUUID().toString()
+                val fallbackRawType = MediaTypeNormalizer.routeType(type)
+                val fallbackCanonicalType = MediaTypeNormalizer.parseFilterType(fallbackRawType)
+                    ?.name?.lowercase() ?: fallbackRawType.lowercase()
                 val entity = DownloadEntity(
                     id = downloadId,
                     url = url,
@@ -324,17 +410,20 @@ class DetailViewModel @Inject constructor(
                         fallback = meta?.name ?: "media",
                         disambiguator = downloadId.take(8),
                     ),
-                    mediaId = meta?.id,
+                    mediaId = meta?.id ?: id,
                     episodeId = _selectedEpisode.value?.id,
                     headers = headerBlock,
                     totalBytes = stream.sizeBytes ?: 0L,
-                    mediaType = meta?.type?.name?.lowercase(),
+                    mediaType = meta?.type?.name?.lowercase() ?: fallbackCanonicalType,
                     genres = meta?.genres?.joinToString("|").orEmpty(),
+                    rawType = meta?.requestType ?: fallbackRawType,
+                    isAdult = meta?.isAdultContent ?: MediaTypeNormalizer.isAdultType(fallbackRawType),
                 )
                 downloadRepository.enqueue(entity)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Download enqueue failed mediaId=%s reason=%s", _meta.value?.id ?: id, e.message)
             }
         }
     }

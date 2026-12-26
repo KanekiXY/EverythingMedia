@@ -146,7 +146,9 @@ fun DownloadRow(d: DownloadEntity, vm: DownloadsViewModel, navController: NavCon
             title = target.fileName,
             mediaId = d.mediaId,
             episodeId = d.episodeId,
-            mediaType = d.mediaType,
+            mediaType = d.mediaType?.takeIf { it.isNotBlank() } ?: d.rawType.takeIf { it.isNotBlank() },
+            rawType = d.rawType.takeIf { it.isNotBlank() },
+            isAdult = d.isAdult,
             genres = d.genres.split('|').map { it.trim() }.filter { it.isNotEmpty() },
         )
         val encoded = PlayerPayloadCodec.encode(payload)

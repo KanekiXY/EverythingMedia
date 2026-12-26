@@ -58,6 +58,10 @@ data class LibraryEntity(
     val poster: String? = null,
     val providerId: String? = null,
     val addedAt: Long = System.currentTimeMillis(),
+    /** Exact addon/catalog type (`Porn`, `movie`, `series`, ...) used for detail requests. */
+    val rawType: String = "",
+    /** True when saved from an adult catalog/item so NSFW filtering works for movie-type rows too. */
+    val isAdult: Boolean = false,
 )
 
 @Entity(tableName = "watch_progress")
@@ -71,6 +75,10 @@ data class WatchProgressEntity(
     val poster: String? = null,
     val mediaType: String = "",
     val providerId: String = "",
+    /** Exact addon/catalog type for Continue Watching detail/stream handoff. */
+    val rawType: String = "",
+    /** True when playback came from an adult source/item. */
+    val isAdult: Boolean = false,
 )
 
 @Entity(tableName = "downloads")
@@ -92,6 +100,10 @@ data class DownloadEntity(
     val mediaType: String? = null,
     /** Pipe-delimited media genres captured at enqueue time for playback defaults. */
     val genres: String = "",
+    /** Exact addon/catalog type captured at enqueue time for playback handoff. */
+    val rawType: String = "",
+    /** True when the download came from adult content. */
+    val isAdult: Boolean = false,
 )
 
 @Entity(
@@ -117,4 +129,8 @@ data class WatchlistEntity(
     val poster: String? = null,
     val type: String,
     val addedAt: Long = System.currentTimeMillis(),
+    /** Exact addon/catalog type (`Porn`, `movie`, `series`, ...) used for detail requests. */
+    val rawType: String = "",
+    /** True when saved from an adult catalog/item. */
+    val isAdult: Boolean = false,
 )

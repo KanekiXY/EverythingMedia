@@ -19,6 +19,7 @@ import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.SkipIntroConfig
 import com.everythingmedia.app.domain.model.StremioManifest
 import com.everythingmedia.app.download.DownloadMigrator
+import com.everythingmedia.app.source.stremio.StremioCatalogMapper
 import com.everythingmedia.app.download.DownloadStorage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -39,6 +40,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import timber.log.Timber
 import java.io.IOException
 import javax.inject.Inject
 
@@ -127,8 +129,12 @@ class SettingsViewModel @Inject constructor(
     val wifiOnlyDownloads: StateFlow<Boolean> = settingsRepository.wifiOnlyDownloads
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    val showAdultContent: StateFlow<Boolean> = settingsRepository.showAdultContent
+    /** Canonical NSFW preference; every screen observes this same persistent flow. */
+    val adultContentEnabled: StateFlow<Boolean> = settingsRepository.adultContentEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    /** Legacy/UI alias for [adultContentEnabled]. */
+    val showAdultContent: StateFlow<Boolean> get() = adultContentEnabled
 
     val homeCatalogGroups: StateFlow<List<HomeCatalogSettingGroup>> = combine(
         addonDao.getAllAddons(),
@@ -188,20 +194,28 @@ class SettingsViewModel @Inject constructor(
             if (addon.manifestJson.isBlank()) return@mapNotNull null
             val manifest = try {
                 json.decodeFromString<StremioManifest>(addon.manifestJson)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(
+                    e,
+                    "Settings manifest decode failed addon=%s id=%s reason=%s",
+                    addon.name, addon.id, e.message,
+                )
                 return@mapNotNull null
             }
-            val catalogs = manifest.catalogs.map { catalog ->
+            val addonIsAdult = StremioCatalogMapper.isManifestAdult(manifest, addon.isAdult)
+            val catalogs = StremioCatalogMapper.toCatalogs(
+                manifest = manifest,
+                addonId = addon.id,
+                addonIsAdult = addon.isAdult,
+            ).map { catalog ->
                 val type = catalog.type.ifBlank { "movie" }
                 val key = HomeCatalogPolicy.key(addon.id, type, catalog.id)
                 HomeCatalogSettingItem(
                     key = key,
                     catalogId = catalog.id,
-                    name = catalog.name?.takeIf { it.isNotBlank() } ?: catalog.id,
+                    name = catalog.name.takeIf { it.isNotBlank() } ?: catalog.id,
                     type = type,
-                    isAdult = addon.isAdult ||
-                        catalog.behaviorHints?.adult == true ||
-                        MediaTypeNormalizer.isAdultType(type),
+                    isAdult = catalog.isAdult || addonIsAdult || MediaTypeNormalizer.isAdultType(type),
                     visible = HomeCatalogPolicy.isVisible(key, hidden),
                 )
             }
@@ -209,7 +223,7 @@ class SettingsViewModel @Inject constructor(
             HomeCatalogSettingGroup(
                 addonId = addon.id,
                 addonName = addon.name,
-                addonIsAdult = addon.isAdult,
+                addonIsAdult = addonIsAdult,
                 catalogs = catalogs,
             )
         }
@@ -224,7 +238,8 @@ class SettingsViewModel @Inject constructor(
                     secureTokenStore.get(SecureTokenStore.DEBRID_TOKEN) != null
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Secure token status check failed reason=%s", e.message)
             }
         }
     }
@@ -241,17 +256,20 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun setShowAdultContent(enabled: Boolean) {
+    fun setAdultContentEnabled(enabled: Boolean) {
         viewModelScope.launch {
             try {
-                settingsRepository.setShowAdultContent(enabled)
+                settingsRepository.setAdultContentEnabled(enabled)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Set adult content preference failed enabled=%s reason=%s", enabled, e.message)
                 _message.value = "Could not save setting"
             }
         }
     }
+
+    fun setShowAdultContent(enabled: Boolean) = setAdultContentEnabled(enabled)
 
     fun setHomeCatalogVisible(key: String, visible: Boolean) {
         viewModelScope.launch {
@@ -480,7 +498,7 @@ class SettingsViewModel @Inject constructor(
                     val backup = BackupFile(
                         version = 1,
                         wifiOnlyDownloads = settingsRepository.wifiOnlyDownloads.first(),
-                        showAdultContent = settingsRepository.showAdultContent.first(),
+                        showAdultContent = settingsRepository.adultContentEnabled.first(),
                         videoOrientation = settingsRepository.videoOrientation.first().storageValue,
                         hiddenHomeCatalogs = settingsRepository.hiddenHomeCatalogs.first().toList(),
                         skipIntroEnabled = skipIntro.enabled,
@@ -497,7 +515,8 @@ class SettingsViewModel @Inject constructor(
                 _message.value = "Backup exported (tokens excluded)"
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Backup export failed reason=%s", e.message)
                 _message.value = "Backup export failed"
             }
         }
@@ -536,6 +555,22 @@ class SettingsViewModel @Inject constructor(
                     validAddons.forEach { addon ->
                         val parsed = addon.manifestUrl.toHttpUrlOrNull() ?: return@forEach
                         val base = parsed.toString().removeSuffix("/manifest.json").trimEnd('/')
+                        val manifestIsAdult = if (addon.manifestJson.isBlank()) {
+                            false
+                        } else {
+                            try {
+                                StremioCatalogMapper.isManifestAdult(
+                                    json.decodeFromString<StremioManifest>(addon.manifestJson)
+                                )
+                            } catch (e: Exception) {
+                                Timber.w(
+                                    e,
+                                    "Import manifest decode failed addon=%s URL=%s reason=%s",
+                                    addon.name, addon.manifestUrl, e.message,
+                                )
+                                false
+                            }
+                        }
                         addonDao.insert(
                             AddonEntity(
                                 id = addon.id.ifBlank { base },
@@ -544,7 +579,7 @@ class SettingsViewModel @Inject constructor(
                                 baseUrl = addon.baseUrl.ifBlank { base },
                                 version = addon.version,
                                 isEnabled = addon.isEnabled,
-                                isAdult = addon.isAdult,
+                                isAdult = addon.isAdult || manifestIsAdult,
                                 priority = addon.priority,
                                 type = addon.type.takeIf { it == "stremio" || it == "cloudstream_repo" } ?: "stremio",
                                 manifestJson = addon.manifestJson,
@@ -565,7 +600,7 @@ class SettingsViewModel @Inject constructor(
                         )
                     }
                     settingsRepository.setWifiOnlyDownloads(backup.wifiOnlyDownloads)
-                    settingsRepository.setShowAdultContent(backup.showAdultContent)
+                    settingsRepository.setAdultContentEnabled(backup.showAdultContent)
                     settingsRepository.setHiddenHomeCatalogs(backup.hiddenHomeCatalogs.toSet())
                     settingsRepository.setVideoOrientation(OrientationMode.fromStorage(backup.videoOrientation))
                     backup.skipIntroEnabled?.let { settingsRepository.setSkipIntroEnabled(it) }
@@ -586,7 +621,8 @@ class SettingsViewModel @Inject constructor(
                 _message.value = summary
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Backup import failed reason=%s", e.message)
                 _message.value = "Import failed: invalid backup file"
             }
         }

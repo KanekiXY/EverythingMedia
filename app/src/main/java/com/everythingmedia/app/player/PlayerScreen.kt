@@ -936,6 +936,7 @@ fun PlayerScreen(
                     mediaId = payload.mediaId,
                     mediaType = payload.mediaType,
                     providerId = payload.providerId,
+                    rawType = payload.rawType,
                 )
                 if (!viewModel.isCurrentPlayer(exoPlayer)) return@launch
                 val option = result.getOrNull()?.firstOrNull()
@@ -988,7 +989,12 @@ fun PlayerScreen(
         episodesLoading = true
         episodesError = null
         try {
-            val result = viewModel.loadEpisodes(payload.mediaId, payload.mediaType, payload.providerId)
+            val result = viewModel.loadEpisodes(
+                payload.mediaId,
+                payload.mediaType,
+                payload.providerId,
+                payload.rawType,
+            )
             result
                 .onSuccess { list ->
                     episodes = list
@@ -1017,6 +1023,7 @@ fun PlayerScreen(
             mediaId = payload.mediaId,
             mediaType = payload.mediaType,
             providerId = payload.providerId,
+            rawType = payload.rawType,
         )
     }
 
@@ -1030,6 +1037,7 @@ fun PlayerScreen(
                 mediaId = payload.mediaId,
                 mediaType = payload.mediaType,
                 providerId = payload.providerId,
+                rawType = payload.rawType,
             )
             qualityState = result.fold(
                 onSuccess = { QualityPickerState.Ready(it) },

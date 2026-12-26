@@ -5,6 +5,7 @@ import com.everythingmedia.app.data.local.db.AddonEntity
 import com.everythingmedia.app.domain.model.AddonStatus
 import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.StremioManifest
+import com.everythingmedia.app.source.stremio.StremioCatalogMapper
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -58,12 +59,17 @@ object AddonUrls {
 
 object AddonManifestInfo {
     fun isAdult(manifest: StremioManifest): Boolean =
-        manifest.behaviorHints?.adult == true ||
-            manifest.types.any { MediaTypeNormalizer.isAdultType(it) } ||
-            manifest.catalogs.any { catalog ->
-                catalog.behaviorHints?.adult == true ||
-                    MediaTypeNormalizer.isAdultType(catalog.type)
-            }
+        StremioCatalogMapper.isManifestAdult(manifest)
+
+    fun isCatalogAdult(
+        catalog: com.everythingmedia.app.domain.model.StremioCatalog,
+        addonIsAdult: Boolean = false,
+    ): Boolean = StremioCatalogMapper.isCatalogAdult(
+        catalog = catalog,
+        manifestAdult = addonIsAdult ||
+            catalog.behaviorHints?.adult == true ||
+            MediaTypeNormalizer.isAdultType(catalog.type),
+    )
 
     fun statusFor(manifest: StremioManifest): AddonStatus {
         val resources = manifest.resources.map { it.name }.distinct()

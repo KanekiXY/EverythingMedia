@@ -7,6 +7,7 @@ import com.everythingmedia.app.data.local.db.LibraryEntity
 import com.everythingmedia.app.data.local.db.WatchlistDao
 import com.everythingmedia.app.data.local.db.WatchlistEntity
 import com.everythingmedia.app.data.preferences.SettingsRepository
+import com.everythingmedia.app.domain.model.AdultContentPolicy
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -23,16 +24,26 @@ class LibraryViewModel @Inject constructor(
 ) : ViewModel() {
     val library: StateFlow<List<LibraryEntity>> = combine(
         libraryDao.getAll(),
-        settingsRepository.showAdultContent,
+        settingsRepository.adultContentEnabled,
     ) { items, showAdult ->
-        items.filter { showAdult || !it.type.equals("ADULT", ignoreCase = true) }
+        items.filter { item ->
+            showAdult || !AdultContentPolicy.isAdultStored(
+                item.rawType.ifBlank { item.type },
+                item.isAdult,
+            )
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val watchlist: StateFlow<List<WatchlistEntity>> = combine(
         watchlistDao.getAll(),
-        settingsRepository.showAdultContent,
+        settingsRepository.adultContentEnabled,
     ) { items, showAdult ->
-        items.filter { showAdult || !it.type.equals("ADULT", ignoreCase = true) }
+        items.filter { item ->
+            showAdult || !AdultContentPolicy.isAdultStored(
+                item.rawType.ifBlank { item.type },
+                item.isAdult,
+            )
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun removeLibrary(item: LibraryEntity) {

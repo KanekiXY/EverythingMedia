@@ -73,6 +73,8 @@ import androidx.navigation.NavController
 import coil3.compose.AsyncImage
 import com.everythingmedia.app.domain.model.Episode
 import com.everythingmedia.app.domain.model.EpisodeOrdering
+import com.everythingmedia.app.domain.model.MediaMeta
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.StreamLink
 import com.everythingmedia.app.player.PlayerPayload
 import com.everythingmedia.app.player.PlayerPayloadCodec
@@ -98,17 +100,42 @@ fun DetailScreen(
     val meta by viewModel.meta.collectAsStateWithLifecycle()
     val streams by viewModel.streams.collectAsStateWithLifecycle()
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val isStreamsLoading by viewModel.isStreamsLoading.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val selectedEpisode by viewModel.selectedEpisode.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
 
-    if (isLoading) {
+    val m = meta
+    if (isLoading || (m == null && isStreamsLoading)) {
         DetailLoadingSkeleton()
         return
     }
 
-    val m = meta
     if (m == null) {
+        if (streams.isNotEmpty()) {
+            StreamsOnlyDetail(
+                requestType = type,
+                mediaId = id,
+                streams = streams,
+                onRetry = { viewModel.load(type, id, providerId, episodeId) },
+                onPlay = { stream ->
+                    val streamUrl = stream.url ?: return@StreamsOnlyDetail
+                    val payload = buildPlayerPayload(
+                        meta = null,
+                        requestType = type,
+                        fallbackId = id,
+                        fallbackTitle = id,
+                        stream = stream,
+                        streamUrl = streamUrl,
+                        episode = null,
+                    )
+                    val encoded = PlayerPayloadCodec.encode(payload)
+                    navController.navigate("player?payload=${Uri.encode(encoded)}")
+                },
+                onDownload = { stream -> viewModel.downloadStream(stream) },
+            )
+            return
+        }
         Box(Modifier.fillMaxSize().background(Obsidian).padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(
@@ -147,19 +174,25 @@ fun DetailScreen(
     }
 
     val imageContext = LocalContext.current
-    val backdropModel = remember(m.background, m.poster) {
-        ImageRequest.Builder(imageContext)
-            .data(m.background ?: m.poster)
-            .size(Size(1080, 640))
-            .crossfade(200)
-            .build()
+    val backdropUrl = m.background?.takeIf { it.isNotBlank() } ?: m.poster?.takeIf { it.isNotBlank() }
+    val backdropModel = remember(backdropUrl) {
+        backdropUrl?.let { url ->
+            ImageRequest.Builder(imageContext)
+                .data(url)
+                .size(Size(1080, 640))
+                .crossfade(200)
+                .build()
+        }
     }
-    val posterModel = remember(m.poster, m.id) {
-        ImageRequest.Builder(imageContext)
-            .data(m.poster)
-            .size(Size(300, 450))
-            .crossfade(200)
-            .build()
+    val posterUrl = m.poster?.takeIf { it.isNotBlank() }
+    val posterModel = remember(posterUrl, m.id) {
+        posterUrl?.let { url ->
+            ImageRequest.Builder(imageContext)
+                .data(url)
+                .size(Size(300, 450))
+                .crossfade(200)
+                .build()
+        }
     }
 
     var expandedSynopsis by remember { mutableStateOf(false) }
@@ -180,18 +213,20 @@ fun DetailScreen(
         }
         item {
             Box(Modifier.fillMaxWidth().height(320.dp).background(SurfaceDark)) {
-                AsyncImage(
-                    model = backdropModel,
-                    contentDescription = m.name,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
+                if (backdropModel != null) {
+                    AsyncImage(
+                        model = backdropModel,
+                        contentDescription = m.name,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
                 Box(
                     Modifier.fillMaxSize().background(
                         Brush.verticalGradient(listOf(Color.Transparent, Obsidian)),
                     )
                 )
-                if (m.poster != null) {
+                if (posterModel != null) {
                     AsyncImage(
                         model = posterModel,
                         contentDescription = m.name,
@@ -217,15 +252,18 @@ fun DetailScreen(
                 if (m.genres.isNotEmpty()) {
                     Text(m.genres.joinToString(" · "), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 }
-                Text(
-                    m.description ?: "",
-                    color = TextSecondary,
-                    maxLines = if (expandedSynopsis) Int.MAX_VALUE else 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (!m.description.isNullOrBlank() && m.description.length > 180) {
-                    TextButton(onClick = { expandedSynopsis = !expandedSynopsis }) {
-                        Text(if (expandedSynopsis) "Show less" else "Read more")
+                val description = m.description?.takeIf { it.isNotBlank() }
+                if (description != null) {
+                    Text(
+                        description,
+                        color = TextSecondary,
+                        maxLines = if (expandedSynopsis) Int.MAX_VALUE else 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (description.length > 180) {
+                        TextButton(onClick = { expandedSynopsis = !expandedSynopsis }) {
+                            Text(if (expandedSynopsis) "Show less" else "Read more")
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -296,31 +334,14 @@ fun DetailScreen(
             onDismiss = { showStreamSheet = false },
             onPlay = { stream ->
                 val streamUrl = stream.url ?: return@StreamPickerSheet
-                val episode = selectedEpisode
-                val payload = PlayerPayload(
-                    url = streamUrl,
-                    title = m.name,
-                    headers = stream.headers,
-                    imdbId = m.id.takeIf { it.startsWith("tt") },
-                    season = episode?.season,
-                    episode = episode?.episode,
-                    subtitles = stream.subtitles.map { sub ->
-                        PlayerSubtitle(
-                            url = sub.url,
-                            lang = sub.lang.ifBlank { "und" },
-                            label = sub.label,
-                        )
-                    },
-                    mediaId = m.id,
-                    episodeId = episode?.id,
-                    episodeTitle = episode?.title,
-                    mediaType = m.type.name.lowercase(),
-                    genres = m.genres,
-                    poster = m.poster,
-                    providerId = stream.providerId,
-                    introStartMs = episode?.introStartMs,
-                    introEndMs = episode?.introEndMs,
-                    outroStartMs = episode?.outroStartMs,
+                val payload = buildPlayerPayload(
+                    meta = m,
+                    requestType = m.requestType,
+                    fallbackId = id,
+                    fallbackTitle = m.name,
+                    stream = stream,
+                    streamUrl = streamUrl,
+                    episode = selectedEpisode,
                 )
                 val encoded = PlayerPayloadCodec.encode(payload)
                 showStreamSheet = false
@@ -330,6 +351,107 @@ fun DetailScreen(
         )
     }
 }
+}
+
+@Composable
+private fun StreamsOnlyDetail(
+    requestType: String,
+    mediaId: String,
+    streams: List<StreamLink>,
+    onRetry: () -> Unit,
+    onPlay: (StreamLink) -> Unit,
+    onDownload: (StreamLink) -> Unit,
+) {
+    var showStreamSheet by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().background(Obsidian).padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(
+                "Metadata unavailable",
+                color = TextPrimary,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                "${MediaTypeNormalizer.routeType(requestType)} \u00b7 $mediaId",
+                color = TextSecondary,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "${streams.size} stream${if (streams.size == 1) "" else "s"} available",
+                color = TextSecondary,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { showStreamSheet = true },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) { Text("Open Streams (${streams.size})", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                OutlinedButton(
+                    onClick = onRetry,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) { Text("Retry", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            }
+        }
+    }
+    if (showStreamSheet) {
+        StreamPickerSheet(
+            streams = streams,
+            onDismiss = { showStreamSheet = false },
+            onPlay = { stream ->
+                showStreamSheet = false
+                onPlay(stream)
+            },
+            onDownload = onDownload,
+        )
+    }
+}
+
+private fun buildPlayerPayload(
+    meta: MediaMeta?,
+    requestType: String,
+    fallbackId: String,
+    fallbackTitle: String,
+    stream: StreamLink,
+    streamUrl: String,
+    episode: Episode?,
+): PlayerPayload {
+    val mediaId = meta?.id?.takeIf { it.isNotBlank() } ?: fallbackId
+    val canonicalType = meta?.type?.name?.lowercase()
+        ?: MediaTypeNormalizer.parseFilterType(requestType)?.name?.lowercase()
+        ?: requestType.lowercase()
+    val rawType = meta?.requestType?.takeIf { it.isNotBlank() }
+        ?: MediaTypeNormalizer.routeType(requestType)
+    val isAdult = meta?.isAdultContent ?: MediaTypeNormalizer.isAdultType(rawType)
+    return PlayerPayload(
+        url = streamUrl,
+        title = meta?.name?.takeIf { it.isNotBlank() } ?: fallbackTitle.ifBlank { fallbackId },
+        headers = stream.headers,
+        imdbId = mediaId.takeIf { it.startsWith("tt") },
+        season = episode?.season,
+        episode = episode?.episode,
+        subtitles = stream.subtitles
+            .filter { it.url.isNotBlank() }
+            .map { sub ->
+                PlayerSubtitle(
+                    url = sub.url,
+                    lang = sub.lang.ifBlank { "und" },
+                    label = sub.label,
+                )
+            },
+        mediaId = mediaId,
+        episodeId = episode?.id,
+        episodeTitle = episode?.title,
+        mediaType = canonicalType,
+        rawType = rawType,
+        isAdult = isAdult,
+        genres = meta?.genres.orEmpty(),
+        poster = meta?.poster,
+        providerId = stream.providerId,
+        introStartMs = episode?.introStartMs,
+        introEndMs = episode?.introEndMs,
+        outroStartMs = episode?.outroStartMs,
+    )
 }
 
 @Composable

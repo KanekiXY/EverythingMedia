@@ -275,7 +275,8 @@ class DownloadWorker @AssistedInject constructor(
                 settingsRepository.downloadsTreeUri.first()
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Download tree URI read failed id=%s reason=%s", downloadId, e.message)
                 null
             }
             val staging = DownloadStorage.fileFor(applicationContext, fileName)

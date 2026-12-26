@@ -1,6 +1,5 @@
 package com.everythingmedia.app.data.repository
 
-import com.everythingmedia.app.BuildConfig
 import com.everythingmedia.app.data.local.db.AddonDao
 import com.everythingmedia.app.data.local.db.AddonEntity
 import com.everythingmedia.app.data.local.db.CatalogCacheDao
@@ -54,12 +53,27 @@ class AddonRepository @Inject constructor(
 
     init {
         scope.launch {
-            combine(addonDao.getAllAddons(), settingsRepository.showAdultContent) { list, showAdult ->
-                list to showAdult
-            }.collectLatest { (list, showAdult) ->
+            combine(addonDao.getAllAddons(), settingsRepository.adultContentEnabled) { list, adultEnabled ->
+                list to adultEnabled
+            }.collectLatest { (list, adultEnabled) ->
+                val skippedAdult = list.filter { addon ->
+                    addon.isEnabled && !adultEnabled && isEffectiveAdult(addon)
+                }
+                if (skippedAdult.isNotEmpty()) {
+                    Timber.d(
+                        "Addon gate skipped adult addons=%s reason=adultContentEnabled=false",
+                        skippedAdult.joinToString(",") { "${it.name}(${it.id})" },
+                    )
+                }
+                val active = list.filter { addon ->
+                    addon.isEnabled && (adultEnabled || !isEffectiveAdult(addon))
+                }
                 sourceManager.setProviders(
-                    list.filter { it.isEnabled && (showAdult || !it.isAdult) }
-                        .map { StremioSourceProvider.fromAddon(it, client, json) }
+                    active.map { StremioSourceProvider.fromAddon(it, client, json) }
+                )
+                Timber.d(
+                    "Addon providers rebuilt adultEnabled=%s active=%d skippedAdult=%d",
+                    adultEnabled, active.size, skippedAdult.size,
                 )
                 // Inspect missing/failed addons concurrently so one slow addon cannot block DB updates or others.
                 list.forEach { addon ->
@@ -69,6 +83,22 @@ class AddonRepository @Inject constructor(
                     }
                 }
             }
+        }
+    }
+
+    /** Re-evaluate the persisted manifest so stale `isAdult=false` rows are still gated safely. */
+    private fun isEffectiveAdult(addon: AddonEntity): Boolean {
+        if (addon.isAdult) return true
+        if (addon.manifestJson.isBlank()) return false
+        return try {
+            AddonManifestInfo.isAdult(json.decodeFromString<StremioManifest>(addon.manifestJson))
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Addon manifest cache parse failed addon=%s id=%s url=%s reason=%s",
+                addon.name, addon.id, addon.manifestUrl, e.message,
+            )
+            false
         }
     }
 
@@ -91,15 +121,17 @@ class AddonRepository @Inject constructor(
         }
         val addon = result.addon
         if (result.manifest != null && result.errorMessage == null && addon != null) {
+            Timber.d(
+                "addAddon success addon=%s id=%s URL=%s types=%s adult=%s",
+                addon.name, addon.id, addon.manifestUrl, result.manifest.types, addon.isAdult,
+            )
             _statuses.update { it + (addon.id to AddonManifestInfo.statusFor(result.manifest)) }
         } else if (addon != null) {
             val message = result.errorMessage ?: "Could not load addon manifest"
-            if (BuildConfig.DEBUG) {
-                Timber.w(
-                    "addAddon failed URL=%s error=%s",
-                    addon.manifestUrl, message,
-                )
-            }
+            Timber.w(
+                "addAddon failed addon=%s URL=%s error=%s",
+                addon.name, addon.manifestUrl, message,
+            )
             _statuses.update {
                 it + (addon.id to AddonStatus(label = message, error = message))
             }
@@ -138,14 +170,17 @@ class AddonRepository @Inject constructor(
                 if (updated != addon) {
                     addonDao.update(updated)
                 }
+                Timber.d(
+                    "inspect success addon=%s id=%s URL=%s HTTP=%d adult=%s types=%s idPrefixes=%s",
+                    updated.name, updated.id, updated.manifestUrl, fetched.httpStatus,
+                    updated.isAdult, manifest.types, manifest.idPrefixes,
+                )
             } else {
                 val message = fetched.errorMessage ?: "Could not load addon manifest"
-                if (BuildConfig.DEBUG) {
-                    Timber.w(
-                        "inspect failed URL=%s error=%s",
-                        addon.manifestUrl, message,
-                    )
-                }
+                Timber.w(
+                    "inspect failed addon=%s URL=%s HTTP=%d error=%s",
+                    addon.name, addon.manifestUrl, fetched.httpStatus, message,
+                )
                 _statuses.update {
                     it + (addon.id to AddonStatus(
                         label = message,
@@ -166,6 +201,10 @@ class AddonRepository @Inject constructor(
                 val status = response.code
                 val encoding = response.header("Content-Encoding")
                 if (!response.isSuccessful) {
+                    Timber.w(
+                        "Manifest fetch failed URL=%s HTTP=%d contentEncoding=%s",
+                        manifestUrl, status, encoding,
+                    )
                     return ManifestFetchResult(
                         manifest = null,
                         httpStatus = status,
@@ -178,7 +217,12 @@ class AddonRepository @Inject constructor(
                 try {
                     val manifest = json.decodeFromString<StremioManifest>(body)
                     ManifestFetchResult(manifest, status, encoding, null)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Timber.w(
+                        e,
+                        "Manifest JSON parse failed URL=%s HTTP=%d contentEncoding=%s reason=%s",
+                        manifestUrl, status, encoding, e.message,
+                    )
                     ManifestFetchResult(
                         manifest = null,
                         httpStatus = status,
@@ -189,7 +233,12 @@ class AddonRepository @Inject constructor(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Manifest network failed URL=%s HTTP=0 reason=%s",
+                manifestUrl, e.message,
+            )
             ManifestFetchResult(
                 manifest = null,
                 httpStatus = 0,

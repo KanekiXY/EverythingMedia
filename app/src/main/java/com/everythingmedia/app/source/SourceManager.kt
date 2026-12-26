@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
+import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -21,6 +22,10 @@ class SourceManager @Inject constructor() {
 
     fun setProviders(list: List<SourceProvider>) {
         _providers.value = list.sortedBy { it.priority }
+        Timber.d(
+            "SourceManager providers set count=%d providers=%s",
+            list.size, list.joinToString(",") { "${it.name}(${it.id})${if (it.isAdult) "[adult]" else ""}" },
+        )
     }
 
     fun addProvider(provider: SourceProvider) {
@@ -35,21 +40,130 @@ class SourceManager @Inject constructor() {
 
     suspend fun getProvidersWithResource(name: String, type: String? = null): List<SourceProvider> {
         val providers = getEnabled()
-        if (providers.isEmpty()) return emptyList()
-        return coroutineScope {
+        if (providers.isEmpty()) {
+            Timber.d("Resource lookup resource=%s type=%s providers=0 selected=0", name, type)
+            return emptyList()
+        }
+        val evaluated = coroutineScope {
             providers.map { provider ->
                 async {
                     val supported = try {
                         provider.supportsResource(name, type)
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Timber.w(
+                            e,
+                            "Provider resource check failed addon=%s id=%s resource=%s type=%s reason=%s",
+                            provider.name, provider.id, name, type, e.message,
+                        )
                         false
+                    }
+                    if (!supported) {
+                        Timber.d(
+                            "Provider skipped addon=%s id=%s resource=%s type=%s reason=resource-not-supported",
+                            provider.name, provider.id, name, type,
+                        )
                     }
                     provider to supported
                 }
-            }.awaitAll().mapNotNull { (provider, supported) -> provider.takeIf { supported } }
+            }.awaitAll()
         }
+        val selected = evaluated.mapNotNull { (provider, supported) -> provider.takeIf { supported } }
+        Timber.d(
+            "Resource lookup resource=%s type=%s providers=%d selected=%d skipped=%s",
+            name, type, providers.size, selected.size,
+            evaluated.filterNot { it.second }.joinToString(",") { it.first.name },
+        )
+        return selected
+    }
+
+    /**
+     * Returns providers able to handle the exact addon `type` and custom `id`, ordered so the
+     * catalog provider wins first, then providers whose id-prefix rules accept the id.
+     */
+    suspend fun getProvidersFor(
+        resource: String,
+        type: String,
+        id: String,
+        preferredProviderId: String = "",
+        fallbackToAllEnabled: Boolean = true,
+    ): List<SourceProvider> {
+        val withResource = try {
+            getProvidersWithResource(resource, type)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Resource lookup failed resource=%s type=%s id=%s reason=%s",
+                resource, type, id, e.message,
+            )
+            emptyList()
+        }
+        val enabled = getEnabled()
+        val resourceCandidates = if (withResource.isEmpty() && fallbackToAllEnabled) {
+            Timber.d(
+                "Resource lookup fallback resource=%s type=%s id=%s reason=no-provider-declares-resource",
+                resource, type, id,
+            )
+            enabled
+        } else {
+            withResource
+        }
+        if (resourceCandidates.isEmpty()) return emptyList()
+        // The provider that supplied the catalog row is always kept in the lookup pool even if
+        // its manifest resource/type declaration is incomplete, so adult/custom addons are not
+        // silently skipped during detail/stream handoff.
+        val preferred = preferredProviderId.takeIf { it.isNotBlank() }?.let { idOrPrefix ->
+            enabled.firstOrNull { it.id == idOrPrefix }
+        }
+        val candidates = if (preferred != null && resourceCandidates.none { it.id == preferred.id }) {
+            Timber.d(
+                "Lookup added preferred provider not declared for resource addon=%s id=%s resource=%s type=%s mediaId=%s",
+                preferred.name, preferred.id, resource, type, id,
+            )
+            listOf(preferred) + resourceCandidates
+        } else {
+            resourceCandidates
+        }
+        val matched = coroutineScope {
+            candidates.map { provider ->
+                async {
+                    val matches = try {
+                        provider.supportsId(type, id, resource)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.w(
+                            e,
+                            "Provider id check failed addon=%s id=%s type=%s mediaId=%s resource=%s reason=%s",
+                            provider.name, provider.id, type, id, resource, e.message,
+                        )
+                        // Keep the provider in the candidate pool when its manifest is unreadable.
+                        true
+                    }
+                    if (!matches) {
+                        Timber.d(
+                            "Provider id-prefix skipped addon=%s id=%s type=%s mediaId=%s resource=%s",
+                            provider.name, provider.id, type, id, resource,
+                        )
+                    }
+                    provider.id to matches
+                }
+            }.awaitAll().toMap()
+        }
+        val ranked = SourceLookupPolicy.rankProviders(
+            providers = candidates,
+            preferredProviderId = preferredProviderId,
+            idMatchedProviderIds = matched.filterValues { it }.keys,
+        )
+        Timber.d(
+            "Lookup providers resource=%s type=%s mediaId=%s preferred=%s candidates=%d ordered=%s",
+            resource, type, id, preferredProviderId, candidates.size,
+            ranked.joinToString(",") { it.name },
+        )
+        return ranked
     }
 
     suspend fun searchAll(query: String, type: String? = null): Flow<MediaItem> = flow {
@@ -57,10 +171,20 @@ class SourceManager @Inject constructor() {
             getEnabled().map { provider ->
                 async {
                     try {
-                        provider.search(query, type)
+                        val items = provider.search(query, type)
+                        Timber.d(
+                            "searchAll provider addon=%s id=%s query=\"%s\" type=%s raw=%d",
+                            provider.name, provider.id, query, type, items.size,
+                        )
+                        items
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Timber.w(
+                            e,
+                            "searchAll provider failed addon=%s id=%s query=\"%s\" type=%s reason=%s",
+                            provider.name, provider.id, query, type, e.message,
+                        )
                         emptyList()
                     }
                 }
@@ -78,7 +202,12 @@ class SourceManager @Inject constructor() {
             provider.getCatalogItems(catalog, extras)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Catalog fetch failed addon=%s id=%s catalog=%s type=%s extras=%s reason=%s",
+                provider.name, provider.id, catalog.id, catalog.type, extras, e.message,
+            )
             emptyList()
         }
     }
@@ -88,7 +217,12 @@ class SourceManager @Inject constructor() {
             provider.getMeta(type, id)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Meta fetch failed addon=%s id=%s type=%s mediaId=%s reason=%s",
+                provider.name, provider.id, type, id, e.message,
+            )
             null
         }
     }
@@ -98,7 +232,12 @@ class SourceManager @Inject constructor() {
             provider.getStreams(type, id)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Stream fetch failed addon=%s id=%s type=%s mediaId=%s reason=%s",
+                provider.name, provider.id, type, id, e.message,
+            )
             emptyList()
         }
     }
@@ -113,7 +252,12 @@ class SourceManager @Inject constructor() {
             provider.getSubtitles(type, id, videoId)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Subtitles fetch failed addon=%s id=%s type=%s mediaId=%s videoId=%s reason=%s",
+                provider.name, provider.id, type, id, videoId, e.message,
+            )
             emptyList()
         }
     }

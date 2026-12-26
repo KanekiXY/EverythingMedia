@@ -183,4 +183,144 @@ class AdultContentPipelineTest {
             )
         )
     }
+
+    @Test
+    fun adult_toggle_filters_search_and_ui_policies_while_custom_ids_survive_merge() {
+        val adultTpb = MediaItem(
+            id = "jstrm:scene:1",
+            type = MediaType.ADULT,
+            name = "TPB Scene",
+            poster = "https://img.example/poster.jpg",
+            types = setOf(MediaType.ADULT),
+            isAdult = true,
+            rawType = "Porn",
+            providerId = "tpb",
+            providerName = "TPB 4K Porn",
+        )
+        val adultTpbDuplicate = MediaItem(
+            id = "jstrm:scene:1",
+            type = MediaType.ADULT,
+            name = "TPB Scene",
+            genres = listOf("MILF"),
+            types = setOf(MediaType.ADULT),
+            isAdult = true,
+            rawType = "Porn",
+            providerId = "tpb",
+            providerName = "TPB 4K Porn",
+        )
+        // OnlyPorn uses catalog type `movie` with a custom porndb id and no tt/imdb id.
+        val adultOnlyPorn = MediaItem(
+            id = "porndb:scene-2",
+            type = MediaType.MOVIE,
+            name = "OnlyPorn Scene",
+            types = setOf(MediaType.MOVIE, MediaType.ADULT),
+            isAdult = true,
+            rawType = "movie",
+            providerId = "onlyporn",
+            providerName = "OnlyPorn",
+        )
+        val sfw = MediaItem(
+            id = "tt12345",
+            type = MediaType.MOVIE,
+            name = "SFW Movie",
+            types = setOf(MediaType.MOVIE),
+            providerId = "cinemeta",
+            providerName = "Cinemeta",
+        )
+        val all = listOf(adultTpb, adultTpbDuplicate, adultOnlyPorn, sfw)
+
+        val withAdult = SearchResultPolicy.filterAndMerge(all, type = null, showAdult = true)
+        assertEquals(setOf("jstrm:scene:1", "porndb:scene-2", "tt12345"), withAdult.map { it.id }.toSet())
+        val mergedAdult = withAdult.first { it.id == "jstrm:scene:1" }
+        assertEquals("Porn", mergedAdult.requestType)
+        assertTrue(mergedAdult.isAdultContent)
+        assertEquals("https://img.example/poster.jpg", mergedAdult.poster)
+        assertEquals(listOf("MILF"), mergedAdult.genres)
+        assertEquals("porndb:scene-2", withAdult.first { it.providerId == "onlyporn" }.id)
+
+        val withoutAdult = SearchResultPolicy.filterAndMerge(all, type = null, showAdult = false)
+        assertEquals(listOf("tt12345"), withoutAdult.map { it.id })
+        assertTrue(withoutAdult.none { it.isAdultContent })
+
+        assertEquals(all, AdultContentPolicy.filterItems(all, adultContentEnabled = true))
+        assertEquals(listOf(sfw), AdultContentPolicy.filterItems(all, adultContentEnabled = false))
+        assertTrue(AdultContentPolicy.isAdultStored("movie", isAdult = true))
+        assertTrue(AdultContentPolicy.isAdultStored("Porn", isAdult = false))
+        assertTrue(AdultContentPolicy.isAdultStored("ADULT", isAdult = false))
+        assertFalse(AdultContentPolicy.isAdultStored("movie", isAdult = false))
+
+        val adultRow = CatalogRow(
+            title = "TPB 4K Porn · XXX Recent",
+            items = listOf(adultTpb),
+            providerName = "TPB 4K Porn",
+            catalog = Catalog(
+                id = "xxx_recent",
+                name = "XXX Recent",
+                type = "Porn",
+                addonId = "tpb",
+                isAdult = true,
+            ),
+        )
+        val mixedRow = CatalogRow(
+            title = "OnlyPorn · Eporner",
+            items = listOf(adultOnlyPorn, sfw),
+            providerName = "OnlyPorn",
+            catalog = Catalog(
+                id = "eporner",
+                name = "OnlyPorn: Eporner",
+                type = "movie",
+                addonId = "onlyporn",
+                isAdult = true,
+            ),
+        )
+        val sfwRow = CatalogRow(
+            title = "Cinemeta · Popular",
+            items = listOf(sfw),
+            providerName = "Cinemeta",
+            catalog = Catalog(
+                id = "top",
+                name = "Popular",
+                type = "movie",
+                addonId = "cinemeta",
+                isAdult = false,
+            ),
+        )
+        val rows = listOf(adultRow, mixedRow, sfwRow)
+
+        val rowsWithAdult = HomeCatalogPolicy.filterRows(rows, hiddenKeys = emptySet(), showAdult = true)
+        assertEquals(listOf("tpb:xxx_recent", "onlyporn:eporner", "cinemeta:top"), rowsWithAdult.map { row ->
+            "${row.catalog!!.addonId}:${row.catalog!!.id}"
+        })
+        assertEquals(
+            listOf("porndb:scene-2", "tt12345"),
+            rowsWithAdult.first { it.catalog!!.addonId == "onlyporn" }.items.map { it.id },
+        )
+
+        val rowsWithoutAdult = HomeCatalogPolicy.filterRows(rows, hiddenKeys = emptySet(), showAdult = false)
+        assertEquals(listOf("cinemeta"), rowsWithoutAdult.map { it.catalog!!.addonId })
+
+        // A movie-type catalog that is not marked adult still hides adult movie items when disabled.
+        val sfwTypeCatalogWithAdultItem = CatalogRow(
+            title = "Mixed",
+            items = listOf(adultOnlyPorn, sfw),
+            providerName = "Mixed",
+            catalog = Catalog(
+                id = "mixed",
+                name = "Mixed",
+                type = "movie",
+                addonId = "mixed",
+                isAdult = false,
+            ),
+        )
+        val filteredMixed = HomeCatalogPolicy.filterRow(
+            row = sfwTypeCatalogWithAdultItem,
+            hiddenKeys = emptySet(),
+            showAdult = false,
+        )
+        assertEquals(listOf("tt12345"), filteredMixed?.items?.map { it.id })
+        assertEquals(
+            2,
+            HomeCatalogPolicy.filterRow(sfwTypeCatalogWithAdultItem, emptySet(), showAdult = true)?.items?.size,
+        )
+    }
 }

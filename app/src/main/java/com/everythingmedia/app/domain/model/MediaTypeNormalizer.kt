@@ -12,7 +12,12 @@ import java.util.Locale
  */
 object MediaTypeNormalizer {
     private val ADULT_TYPE_ALIASES = setOf(
-        "adult", "xxx", "nsfw", "porn", "porno", "erotic", "hentai", "18+", "18plus",
+        "adult", "xxx", "nsfw", "porn", "porno", "pornography", "erotic", "erotica",
+        "hentai", "18+", "18plus", "x-rated", "xrated",
+    )
+
+    private val ADULT_KEYWORDS = listOf(
+        "adult", "xxx", "nsfw", "porn", "erotic", "hentai", "18+", "x-rated",
     )
 
     private val SERIES_TYPE_ALIASES = setOf(
@@ -26,10 +31,22 @@ object MediaTypeNormalizer {
 
     private val TOKEN_SPLIT = Regex("[^a-z0-9]+")
 
+    /**
+     * True for adult/NSFW type labels and adult-labelled addon/catalog slugs (for example
+     * `Porn`, `xxx`, `nsfw`, `erotica`, `OnlyPorn`). Used only for classification, never to
+     * discard items when the adult preference is enabled.
+     */
     fun isAdultType(raw: String?): Boolean {
         val value = raw?.trim()?.lowercase(Locale.ROOT) ?: return false
-        return value in ADULT_TYPE_ALIASES
+        if (value.isEmpty()) return false
+        if (value in ADULT_TYPE_ALIASES) return true
+        val tokens = TOKEN_SPLIT.split(value).filter { it.isNotEmpty() }
+        if (tokens.any { it in ADULT_TYPE_ALIASES }) return true
+        return ADULT_KEYWORDS.any { keyword -> keyword.length >= 3 && value.contains(keyword) }
     }
+
+    /** Broad text hint detection for manifest/catalog names and ids. */
+    fun hasAdultHint(raw: String?): Boolean = isAdultType(raw)
 
     fun isAnimeHint(raw: String?): Boolean {
         val value = raw?.trim()?.lowercase(Locale.ROOT) ?: return false
@@ -49,6 +66,17 @@ object MediaTypeNormalizer {
             value == "other" || value == "unknown" -> MediaType.OTHER
             else -> null
         }
+    }
+
+    /**
+     * Exact route/addon type. Preserves custom casing such as `Porn`, while converting legacy
+     * rows that stored an enum name (`ADULT`, `MOVIE`, ...) back to their Stremio type.
+     */
+    fun routeType(raw: String?): String {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty()) return "movie"
+        if (MediaType.entries.any { it.name == value }) return value.lowercase(Locale.ROOT)
+        return value
     }
 
     /** Primary type stored on domain models; preserves the app's existing enum mapping. */
@@ -183,6 +211,32 @@ object MediaTypeNormalizer {
     fun resourceTypesMatch(declaredTypes: List<String>, requestedType: String?): Boolean {
         if (requestedType.isNullOrBlank()) return true
         if (declaredTypes.isEmpty()) return true
+        if (declaredTypes.any { it.equals(requestedType.trim(), ignoreCase = true) }) return true
         return declaredTypes.any { catalogMatchesType(it, requestedType) }
+    }
+}
+
+/**
+ * Stremio id-prefix matching (`manifest.idPrefixes` and per-resource `idPrefixes`). Custom
+ * prefixes such as `jstrm:`, `porndb:` and `https://` must never be dropped or rewritten.
+ */
+object StremioIdPrefixMatcher {
+    fun matches(id: String, prefixes: List<String>?): Boolean {
+        val cleanPrefixes = prefixes.orEmpty()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (cleanPrefixes.isEmpty()) return true
+        if (id.isBlank()) return false
+        return cleanPrefixes.any { prefix ->
+            id.startsWith(prefix) || id.startsWith(prefix, ignoreCase = true)
+        }
+    }
+
+    fun matchingPrefixLength(id: String, prefixes: List<String>?): Int {
+        return prefixes.orEmpty()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .filter { id.startsWith(it) || id.startsWith(it, ignoreCase = true) }
+            .maxOfOrNull { it.length } ?: 0
     }
 }

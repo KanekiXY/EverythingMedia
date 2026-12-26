@@ -12,6 +12,7 @@ import com.everythingmedia.app.data.local.db.LibraryEntity
 import com.everythingmedia.app.data.local.db.WatchProgressDao
 import com.everythingmedia.app.data.local.db.WatchProgressEntity
 import com.everythingmedia.app.data.preferences.SettingsRepository
+import com.everythingmedia.app.domain.model.AdultContentPolicy
 import com.everythingmedia.app.domain.model.CachedCatalogRow
 import com.everythingmedia.app.domain.model.Catalog
 import com.everythingmedia.app.domain.model.CatalogRow
@@ -21,6 +22,7 @@ import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.domain.model.StremioManifest
 import com.everythingmedia.app.source.SourceManager
 import com.everythingmedia.app.source.SourceProvider
+import com.everythingmedia.app.source.stremio.StremioCatalogMapper
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import timber.log.Timber
 import javax.inject.Inject
 
 @HiltViewModel
@@ -55,11 +58,12 @@ class HomeViewModel @Inject constructor(
 
     val continueWatching: Flow<List<WatchProgressEntity>> = combine(
         watchProgressDao.getRecent(),
-        settingsRepository.showAdultContent,
+        settingsRepository.adultContentEnabled,
     ) { recent, showAdult ->
         recent.filter { item ->
-            item.mediaType.isNotBlank() &&
-                (showAdult || !item.mediaType.equals("adult", ignoreCase = true))
+            val storedType = item.rawType.ifBlank { item.mediaType }
+            (item.mediaType.isNotBlank() || item.rawType.isNotBlank()) &&
+                (showAdult || !AdultContentPolicy.isAdultStored(storedType, item.isAdult))
         }
     }
 
@@ -100,7 +104,7 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             combine(
                 addonDao.getAllAddons(),
-                settingsRepository.showAdultContent,
+                settingsRepository.adultContentEnabled,
                 settingsRepository.hiddenHomeCatalogs,
             ) { addons, showAdult, hidden -> Triple(addons, showAdult, hidden) }
                 .collect { (addons, showAdult, hidden) ->
@@ -110,11 +114,18 @@ class HomeViewModel @Inject constructor(
                     adultContentEnabled = showAdult
                     hiddenCatalogKeys = hidden
                     updateOrder(addons)
-                    _installedAddons.value = addons.filter { showAdult || !it.isAdult }
+                    val adultIds = addons.filter { isAddonAdult(it) }.map { it.id }.toSet()
+                    _installedAddons.value = addons.filter { showAdult || it.id !in adultIds }
                     visibleAddonIds = addons
-                        .filter { it.isEnabled && (showAdult || !it.isAdult) }
+                        .filter { it.isEnabled && (showAdult || it.id !in adultIds) }
                         .map { it.id }
                         .toSet()
+                    if (!showAdult && adultIds.isNotEmpty()) {
+                        Timber.d(
+                            "Home adult gate skipped addons=%s reason=adultContentEnabled=false",
+                            addons.filter { it.id in adultIds }.joinToString(",") { it.name },
+                        )
+                    }
                     pruneForAddons(addons)
                     publishVisibleRows()
                     if (newlyVisible.isNotEmpty()) {
@@ -127,13 +138,14 @@ class HomeViewModel @Inject constructor(
             // Stale-while-revalidate: render cached rows immediately, before any network call.
             // Cache stores the full addon result; adult/catalog visibility is presentation-only.
             val cached = try {
-                val showAdult = settingsRepository.showAdultContent.first()
+                val showAdult = settingsRepository.adultContentEnabled.first()
                 val hidden = settingsRepository.hiddenHomeCatalogs.first()
                 val addons = addonDao.getAllAddons().first()
                 adultContentEnabled = showAdult
                 hiddenCatalogKeys = hidden
+                val adultIds = addons.filter { isAddonAdult(it) }.map { it.id }.toSet()
                 visibleAddonIds = addons
-                    .filter { it.isEnabled && (showAdult || !it.isAdult) }
+                    .filter { it.isEnabled && (showAdult || it.id !in adultIds) }
                     .map { it.id }
                     .toSet()
                 updateOrder(addons)
@@ -143,7 +155,8 @@ class HomeViewModel @Inject constructor(
                     .mapNotNull { entity -> decodeCachedRow(entity) }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Home catalog cache read failed reason=%s", e.message)
                 emptyList()
             }
             if (cached.isNotEmpty()) {
@@ -178,7 +191,12 @@ class HomeViewModel @Inject constructor(
                 providerName = cached.providerName.ifBlank { entity.providerName },
                 catalog = catalog,
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Home catalog cache decode failed addonId=%s catalogId=%s type=%s reason=%s",
+                entity.addonId, entity.catalogId, entity.type, e.message,
+            )
             null
         }
     }
@@ -191,7 +209,10 @@ class HomeViewModel @Inject constructor(
                 coroutineScope {
                     enabled.forEach { provider ->
                         launch {
-                            val catalogs = withCatalogTimeout(emptyList()) {
+                            val catalogs = withCatalogTimeout(
+                                defaultValue = emptyList(),
+                                label = "catalogs addon=${provider.name}",
+                            ) {
                                 provider.getCatalogs()
                             }
                             updateCatalogOrder(provider.id, catalogs)
@@ -234,7 +255,12 @@ class HomeViewModel @Inject constructor(
                 if (addon.manifestJson.isNotBlank()) {
                     val manifest = try {
                         json.decodeFromString<StremioManifest>(addon.manifestJson)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Timber.w(
+                            e,
+                            "Home manifest decode failed addon=%s id=%s reason=%s",
+                            addon.name, addon.id, e.message,
+                        )
                         null
                     }
                     manifest?.catalogs?.forEachIndexed { catalogIndex, catalog ->
@@ -274,7 +300,8 @@ class HomeViewModel @Inject constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Home catalog cache prune failed reason=%s", e.message)
             }
         }
     }
@@ -285,14 +312,31 @@ class HomeViewModel @Inject constructor(
     private suspend fun refreshCatalog(provider: SourceProvider, catalog: Catalog) {
         // Fetch every catalog regardless of the current presentation toggles so toggling a
         // catalog/adult preference updates Home immediately from cached data.
-        val items = withCatalogTimeout(emptyList()) {
+        val items = withCatalogTimeout(
+            defaultValue = emptyList(),
+            label = "catalog addon=${provider.name} catalog=${catalog.id} type=${catalog.type}",
+        ) {
             sourceManager.getCatalogItems(provider, catalog)
         }
-        if (items.isEmpty()) return
+        if (items.isEmpty()) {
+            Timber.d(
+                "Home catalog empty addon=%s catalog=%s type=%s",
+                provider.name, catalog.id, catalog.type,
+            )
+            return
+        }
 
         val normalizedCatalog = catalog.copy(
             addonId = provider.id,
-            isAdult = catalog.isAdult || provider.isAdult,
+            isAdult = catalog.isAdult ||
+                provider.isAdult ||
+                MediaTypeNormalizer.hasAdultHint(catalog.id) ||
+                MediaTypeNormalizer.hasAdultHint(catalog.name) ||
+                MediaTypeNormalizer.isAdultType(catalog.type),
+        )
+        Timber.d(
+            "Home catalog loaded addon=%s catalog=%s type=%s items=%d adult=%s",
+            provider.name, catalog.id, catalog.type, items.size, normalizedCatalog.isAdult,
         )
         val row = CatalogRow(
             title = "${provider.name} \u00b7 ${catalog.name}",
@@ -333,7 +377,12 @@ class HomeViewModel @Inject constructor(
             )
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Home catalog persist failed addon=%s catalog=%s reason=%s",
+                provider.name, catalog.id, e.message,
+            )
         }
     }
 
@@ -396,30 +445,62 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    private suspend fun <T> withCatalogTimeout(defaultValue: T, block: suspend () -> T): T {
-        return withTimeoutOrNull(CATALOG_TIMEOUT_MS) {
-            try {
+    private suspend fun <T> withCatalogTimeout(
+        defaultValue: T,
+        label: String,
+        block: suspend () -> T,
+    ): T {
+        return try {
+            withTimeoutOrNull(CATALOG_TIMEOUT_MS) {
                 block()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
+            } ?: run {
+                Timber.w("Home catalog timeout %s timeoutMs=%d", label, CATALOG_TIMEOUT_MS)
                 defaultValue
             }
-        } ?: defaultValue
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Home catalog fetch failed %s reason=%s", label, e.message)
+            defaultValue
+        }
     }
 
     fun addToLibrary(item: MediaItem) {
         viewModelScope.launch {
-            libraryDao.insert(
-                LibraryEntity(
-                    id = item.id,
-                    mediaId = item.id,
-                    type = item.type.name,
-                    name = item.name,
-                    poster = item.poster,
-                    providerId = item.providerId,
+            try {
+                libraryDao.insert(
+                    LibraryEntity(
+                        id = item.id,
+                        mediaId = item.id,
+                        type = item.type.name,
+                        name = item.name,
+                        poster = item.poster,
+                        providerId = item.providerId,
+                        rawType = item.requestType,
+                        isAdult = item.isAdultContent,
+                    )
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Home library insert failed mediaId=%s reason=%s", item.id, e.message)
+            }
+        }
+    }
+
+    private fun isAddonAdult(addon: AddonEntity): Boolean {
+        if (addon.isAdult) return true
+        if (addon.manifestJson.isBlank()) return false
+        return try {
+            val manifest = json.decodeFromString<StremioManifest>(addon.manifestJson)
+            StremioCatalogMapper.isManifestAdult(manifest)
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Home manifest adult check failed addon=%s id=%s reason=%s",
+                addon.name, addon.id, e.message,
             )
+            false
         }
     }
 

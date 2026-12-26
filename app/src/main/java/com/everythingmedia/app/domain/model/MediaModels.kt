@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.serializer
+import java.util.Locale
 
 enum class MediaType { MOVIE, SERIES, ANIME, ADULT, TV, OTHER }
 
@@ -43,16 +44,26 @@ data class MediaItem(
     val imdbId: String? = null,
     val providerId: String = "",
     val providerName: String = "",
+    /**
+     * Exact type declared by the source/catalog (e.g. `Porn`, `xxx`, `movie`). Never collapse
+     * this to a UI enum when talking to Stremio endpoints.
+     */
+    val rawType: String = "",
 ) {
     val allTypes: Set<MediaType>
         get() = buildSet {
             addAll(types)
             add(type)
-            if (isAdult) add(MediaType.ADULT)
+            if (isAdult || MediaTypeNormalizer.isAdultType(rawType)) add(MediaType.ADULT)
         }
 
     val isAdultContent: Boolean
-        get() = isAdult || type == MediaType.ADULT || MediaType.ADULT in allTypes
+        get() = isAdult || type == MediaType.ADULT || MediaType.ADULT in allTypes ||
+            MediaTypeNormalizer.isAdultType(rawType)
+
+    /** Exact addon-facing type used for detail/meta/stream requests. */
+    val requestType: String
+        get() = rawType.trim().ifBlank { type.name.lowercase(Locale.ROOT) }
 }
 
 @Immutable
@@ -70,7 +81,17 @@ data class MediaMeta(
     val videos: List<Episode> = emptyList(),
     val cast: List<String> = emptyList(),
     val director: List<String> = emptyList(),
-)
+    val rawType: String = "",
+    val isAdult: Boolean = false,
+) {
+    val isAdultContent: Boolean
+        get() = isAdult || type == MediaType.ADULT ||
+            MediaTypeNormalizer.isAdultType(rawType)
+
+    /** Exact addon-facing type used for detail/meta/stream requests. */
+    val requestType: String
+        get() = rawType.trim().ifBlank { type.name.lowercase(Locale.ROOT) }
+}
 
 @Immutable
 data class Episode(

@@ -20,6 +20,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import com.everythingmedia.app.domain.model.MediaType
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.ui.home.PosterCard
 
 @Composable
@@ -35,7 +36,7 @@ fun SearchScreen(
     val completedSources by viewModel.completedSources.collectAsStateWithLifecycle()
     val totalSources by viewModel.totalSources.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
-    val showAdult by viewModel.showAdultContent.collectAsStateWithLifecycle()
+    val showAdult by viewModel.adultContentEnabled.collectAsStateWithLifecycle()
 
     LaunchedEffect(initialQuery) {
         if (initialQuery.isNotBlank()) viewModel.setQuery(initialQuery)
@@ -55,7 +56,9 @@ fun SearchScreen(
             value = query,
             onValueChange = viewModel::setQuery,
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("Search movies, series, anime...") },
+            placeholder = {
+                Text(if (showAdult) "Search movies, series, anime, adult..." else "Search movies, series, anime...")
+            },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             singleLine = true,
         )
@@ -69,13 +72,27 @@ fun SearchScreen(
                 onClick = { viewModel.setTypeFilter(null) },
                 label = { Text("All") },
             )
-            MediaType.entries.filter { showAdult || it != MediaType.ADULT }.forEach { t ->
+            val chipTypes = if (showAdult) MediaType.entries else MediaType.entries.filter { it != MediaType.ADULT }
+            chipTypes.forEach { t ->
                 FilterChip(
                     selected = typeFilter == t,
                     onClick = { viewModel.setTypeFilter(t) },
                     label = { Text(t.name.lowercase().replaceFirstChar { it.uppercase() }) },
                 )
             }
+            FilterChip(
+                selected = showAdult,
+                onClick = { viewModel.setAdultContentEnabled(!showAdult) },
+                label = { Text("NSFW") },
+            )
+        }
+        if (showAdult) {
+            Text(
+                "Adult/NSFW addons and results are included. Turn off NSFW to hide them everywhere.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
         }
         Spacer(Modifier.height(8.dp))
         if (isSearching) {
@@ -128,7 +145,7 @@ fun SearchScreen(
                         modifier = Modifier.size(44.dp),
                     )
                     Text(
-                        "Search movies, series, and anime",
+                        if (showAdult) "Search movies, series, anime, and adult" else "Search movies, series, and anime",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
@@ -154,7 +171,8 @@ fun SearchScreen(
                     contentType = { "poster" },
                 ) { media ->
                     PosterCard(media) {
-                        val base = "detail/${Uri.encode(media.type.name.lowercase())}/${Uri.encode(media.id)}"
+                        val routeType = MediaTypeNormalizer.routeType(media.requestType)
+                        val base = "detail/${Uri.encode(routeType)}/${Uri.encode(media.id)}"
                         val route = if (media.providerId.isBlank()) {
                             base
                         } else {

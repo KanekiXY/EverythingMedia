@@ -39,8 +39,8 @@ android {
         applicationId = "com.everythingmedia.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.4"
+        versionCode = 3
+        versionName = "1.1.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -150,4 +150,5 @@ dependencies {
     implementation(libs.timber)
 
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
 }

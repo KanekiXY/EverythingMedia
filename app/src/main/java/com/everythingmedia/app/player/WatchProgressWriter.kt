@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -29,6 +30,8 @@ class WatchProgressWriter @Inject constructor(
         poster: String?,
         mediaType: String,
         providerId: String,
+        rawType: String = "",
+        isAdult: Boolean = false,
     ) {
         if (mediaId.isNullOrBlank()) return
         if (positionMs < 5_000L || durationMs <= 0L) return
@@ -52,12 +55,15 @@ class WatchProgressWriter @Inject constructor(
                             poster = poster?.takeIf { it.isNotBlank() } ?: existing?.poster,
                             mediaType = mediaType.ifBlank { existing?.mediaType.orEmpty() },
                             providerId = providerId.ifBlank { existing?.providerId.orEmpty() },
+                            rawType = rawType.ifBlank { existing?.rawType.orEmpty() },
+                            isAdult = isAdult || existing?.isAdult == true,
                         )
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Watch progress save failed mediaId=%s reason=%s", mediaId, e.message)
             }
         }
     }

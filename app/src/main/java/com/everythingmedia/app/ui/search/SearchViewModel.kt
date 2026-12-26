@@ -7,6 +7,7 @@ import com.everythingmedia.app.data.preferences.SettingsRepository
 import com.everythingmedia.app.domain.model.MediaItem
 import com.everythingmedia.app.domain.model.MediaType
 import com.everythingmedia.app.domain.model.SearchResultPolicy
+import com.everythingmedia.app.source.ProviderAccessPolicy
 import com.everythingmedia.app.source.SourceManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -26,6 +27,8 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
+import java.util.Locale
 import javax.inject.Inject
 
 @HiltViewModel
@@ -37,8 +40,12 @@ class SearchViewModel @Inject constructor(
 
     val isOnline = networkMonitor.isOnline
 
-    val showAdultContent: StateFlow<Boolean> = settingsRepository.showAdultContent
+    /** Canonical NSFW preference; toggling it re-runs search and refreshes results immediately. */
+    val adultContentEnabled: StateFlow<Boolean> = settingsRepository.adultContentEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    /** Legacy/UI alias for [adultContentEnabled]. */
+    val showAdultContent: StateFlow<Boolean> get() = adultContentEnabled
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
@@ -66,13 +73,33 @@ class SearchViewModel @Inject constructor(
     init {
         // React to the NSFW preference changing while a search screen is alive.
         viewModelScope.launch {
-            settingsRepository.showAdultContent
+            settingsRepository.adultContentEnabled
                 .drop(1)
-                .collect {
+                .collect { enabled ->
+                    if (!enabled && _typeFilter.value == MediaType.ADULT) {
+                        _typeFilter.value = null
+                    }
+                    if (!enabled) {
+                        _results.update { items -> items.filterNot { it.isAdultContent } }
+                    }
                     if (_query.value.trim().length >= 2) {
                         scheduleSearch(debounceMs = 0L, force = true)
                     }
                 }
+        }
+    }
+
+    /** Toggles the canonical NSFW preference from the Search screen without restarting. */
+    fun setAdultContentEnabled(enabled: Boolean) {
+        if (adultContentEnabled.value == enabled) return
+        viewModelScope.launch {
+            try {
+                settingsRepository.setAdultContentEnabled(enabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Search adult preference update failed enabled=%s", enabled)
+            }
         }
     }
 
@@ -122,15 +149,25 @@ class SearchViewModel @Inject constructor(
             return
         }
 
-        val providers = sourceManager.getEnabled()
         val showAdult = try {
-            settingsRepository.showAdultContent.first()
+            settingsRepository.adultContentEnabled.first()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(e, "Search adult preference read failed; defaulting to enabled")
             true
         }
+        val allEnabled = sourceManager.getEnabled()
+        val providers = ProviderAccessPolicy.filterProviders(allEnabled, showAdult)
+        val skippedAdult = ProviderAccessPolicy.skippedAdultProviders(allEnabled, showAdult)
+        if (skippedAdult.isNotEmpty()) {
+            Timber.d(
+                "Search provider gate skipped adult addons=%s query=\"%s\" type=%s reason=adultContentEnabled=false",
+                skippedAdult.joinToString(",") { "${it.name}(${it.id})" }, trimmed, type,
+            )
+        }
         val providerKey = providers.joinToString(",") { it.id }
+        val typeRequest = type?.name?.lowercase(Locale.ROOT)
         val cacheKey = "$providerKey|$trimmed|${type?.name.orEmpty()}|$showAdult"
         if (!force) {
             val cached = synchronized(cacheLock) {
@@ -142,12 +179,21 @@ class SearchViewModel @Inject constructor(
                     _totalSources.value = providers.size
                     _completedSources.value = providers.size
                     _isSearching.value = false
+                    Timber.d(
+                        "Search cache hit query=\"%s\" type=%s showAdult=%s providers=%d results=%d",
+                        trimmed, type, showAdult, providers.size, cached.second.size,
+                    )
                 }
                 return
             }
         }
 
         if (generation != searchGeneration) return
+        Timber.d(
+            "Search start query=\"%s\" type=%s showAdult=%s providers=%s",
+            trimmed, type, showAdult,
+            providers.joinToString(",") { "${it.name}(${it.id})" },
+        )
         _totalSources.value = providers.size
         _completedSources.value = 0
         _isSearching.value = true
@@ -159,28 +205,54 @@ class SearchViewModel @Inject constructor(
 
         val dedup = LinkedHashMap<String, MediaItem>()
         val mutex = Mutex()
+        var rawTotal = 0
+        var adultTotal = 0
         try {
             supervisorScope {
                 providers.forEach { provider ->
                     launch(Dispatchers.IO) {
                         val items = try {
-                            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
-                                provider.search(trimmed, type?.name?.lowercase())
-                            } ?: emptyList()
+                            val result = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                                provider.search(trimmed, typeRequest)
+                            }
+                            if (result == null) {
+                                Timber.w(
+                                    "Search provider timeout addon=%s id=%s query=\"%s\" type=%s timeoutMs=%d",
+                                    provider.name, provider.id, trimmed, typeRequest, PROVIDER_TIMEOUT_MS,
+                                )
+                                emptyList()
+                            } else {
+                                result
+                            }
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            Timber.w(
+                                e,
+                                "Search provider failed addon=%s id=%s query=\"%s\" type=%s reason=%s",
+                                provider.name, provider.id, trimmed, typeRequest, e.message,
+                            )
                             emptyList()
                         }
                         if (generation != searchGeneration) return@launch
-                        val snapshot = mutex.withLock {
+                        val providerAdult = items.count { it.isAdultContent }
+                        val (snapshot, postFilterCount) = mutex.withLock {
+                            rawTotal += items.size
+                            adultTotal += providerAdult
+                            val accepted = items.count { SearchResultPolicy.matchesAdult(it, showAdult) }
                             items.forEach { item ->
                                 if (SearchResultPolicy.matchesAdult(item, showAdult)) {
                                     SearchResultPolicy.add(dedup, item)
                                 }
                             }
-                            SearchResultPolicy.filter(dedup.values, type, showAdult = true)
+                            val filtered = SearchResultPolicy.filter(dedup.values, type, showAdult = showAdult)
+                            filtered to accepted
                         }
+                        Timber.d(
+                            "Search provider done addon=%s id=%s query=\"%s\" type=%s raw=%d adult=%d accepted=%d merged=%d postFilter=%d",
+                            provider.name, provider.id, trimmed, typeRequest, items.size, providerAdult,
+                            postFilterCount, dedup.size, snapshot.size,
+                        )
                         if (generation == searchGeneration) {
                             _results.value = snapshot
                             _completedSources.update { it + 1 }
@@ -190,6 +262,10 @@ class SearchViewModel @Inject constructor(
             }
             if (generation == searchGeneration) {
                 val finalSnapshot = _results.value
+                Timber.d(
+                    "Search finished query=\"%s\" type=%s showAdult=%s providers=%d raw=%d adult=%d postFilter=%d",
+                    trimmed, type, showAdult, providers.size, rawTotal, adultTotal, finalSnapshot.size,
+                )
                 synchronized(cacheLock) {
                     cache[cacheKey] = System.currentTimeMillis() to finalSnapshot
                     trimCacheLocked()
@@ -197,8 +273,13 @@ class SearchViewModel @Inject constructor(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             // Provider failures are already isolated per provider; keep last partial results.
+            Timber.w(
+                e,
+                "Search aggregation failed query=\"%s\" type=%s completed=%d/%d reason=%s",
+                trimmed, type, _completedSources.value, providers.size, e.message,
+            )
         } finally {
             if (generation == searchGeneration) {
                 _isSearching.value = false

@@ -29,6 +29,7 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.size.Size
+import com.everythingmedia.app.domain.model.MediaTypeNormalizer
 import com.everythingmedia.app.ui.theme.Obsidian
 import com.everythingmedia.app.ui.theme.SurfaceDark
 import com.everythingmedia.app.ui.theme.TextPrimary
@@ -65,7 +66,12 @@ fun LibraryScreen(navController: NavController, viewModel: LibraryViewModel = hi
                             name = item.name,
                             poster = item.poster,
                             onClick = {
-                                navigateToDetail(navController, item.type, item.mediaId, item.providerId.orEmpty())
+                                navigateToDetail(
+                                    navController = navController,
+                                    type = item.rawType.ifBlank { item.type },
+                                    mediaId = item.mediaId,
+                                    providerId = item.providerId.orEmpty(),
+                                )
                             },
                             onRemove = { viewModel.removeLibrary(item) },
                         )
@@ -92,7 +98,12 @@ fun LibraryScreen(navController: NavController, viewModel: LibraryViewModel = hi
                             name = item.name,
                             poster = item.poster,
                             onClick = {
-                                navigateToDetail(navController, item.type, item.mediaId, "")
+                                navigateToDetail(
+                                    navController = navController,
+                                    type = item.rawType.ifBlank { item.type },
+                                    mediaId = item.mediaId,
+                                    providerId = "",
+                                )
                             },
                             onRemove = { viewModel.removeWatchlist(item) },
                         )
@@ -189,7 +200,7 @@ private fun navigateToDetail(
     mediaId: String,
     providerId: String,
 ) {
-    val routeType = type.lowercase().ifBlank { "movie" }
+    val routeType = MediaTypeNormalizer.routeType(type)
     val base = "detail/${Uri.encode(routeType)}/${Uri.encode(mediaId)}"
     val route = if (providerId.isBlank()) base else "$base?providerId=${Uri.encode(providerId)}"
     navController.navigate(route)

@@ -21,17 +21,22 @@ internal object StremioMediaMapper {
         catalog: Catalog,
     ): MediaItem? {
         val itemId = meta.id?.takeIf { it.isNotBlank() } ?: return null
-        val itemName = meta.name?.takeIf { it.isNotBlank() } ?: return null
+        // Fall back to the id for a missing display name instead of dropping valid adult/custom
+        // items; several addons omit optional metadata.
+        val itemName = meta.name?.takeIf { it.isNotBlank() } ?: itemId
         val rawGenres = meta.genres.orEmpty()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         val rawTags = meta.tags.orEmpty()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        val rawType = catalog.type.trim().ifBlank { meta.type.orEmpty().trim() }
         val adultHint = meta.behaviorHints?.adult == true ||
             catalog.isAdult ||
             MediaTypeNormalizer.isAdultType(meta.type) ||
             MediaTypeNormalizer.isAdultType(catalog.type) ||
+            MediaTypeNormalizer.isAdultType(catalog.id) ||
+            MediaTypeNormalizer.isAdultType(catalog.name) ||
             rawGenres.any(MediaTypeNormalizer::isAdultType) ||
             rawTags.any(MediaTypeNormalizer::isAdultType)
         val types = MediaTypeNormalizer.resolveTypes(
@@ -62,13 +67,26 @@ internal object StremioMediaMapper {
             rating = meta.imdbRating?.toDoubleOrNull(),
             providerId = providerId,
             providerName = providerName,
+            rawType = rawType,
         )
     }
 
-    fun toMediaMeta(meta: StremioMeta): MediaMeta? {
-        val metaId = meta.id?.takeIf { it.isNotBlank() } ?: return null
-        val metaName = meta.name?.takeIf { it.isNotBlank() } ?: return null
-        val mediaType = MediaTypeNormalizer.primaryType(meta.type)
+    fun toMediaMeta(
+        meta: StremioMeta,
+        requestedType: String = "",
+        requestedId: String = "",
+    ): MediaMeta? {
+        val metaId = meta.id?.takeIf { it.isNotBlank() }
+            ?: requestedId.takeIf { it.isNotBlank() }
+            ?: return null
+        val metaName = meta.name?.takeIf { it.isNotBlank() } ?: metaId
+        val rawType = meta.type?.takeIf { it.isNotBlank() } ?: requestedType
+        val mediaType = MediaTypeNormalizer.primaryType(rawType, requestedType)
+        val rawGenres = meta.genres ?: emptyList()
+        val isAdult = meta.behaviorHints?.adult == true ||
+            MediaTypeNormalizer.isAdultType(rawType) ||
+            MediaTypeNormalizer.isAdultType(requestedType) ||
+            rawGenres.any(MediaTypeNormalizer::isAdultType)
         return MediaMeta(
             id = metaId,
             type = mediaType,
@@ -78,7 +96,7 @@ internal object StremioMediaMapper {
             description = meta.description,
             year = parseYear(meta.year, meta.releaseInfo, meta.released),
             runtime = meta.runtime,
-            genres = meta.genres ?: emptyList(),
+            genres = rawGenres,
             rating = meta.imdbRating?.toDoubleOrNull(),
             videos = meta.videos?.mapNotNull { v ->
                 val vid = v.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
@@ -100,6 +118,8 @@ internal object StremioMediaMapper {
             } ?: emptyList(),
             cast = meta.cast ?: emptyList(),
             director = meta.director ?: emptyList(),
+            rawType = rawType,
+            isAdult = isAdult,
         )
     }
 

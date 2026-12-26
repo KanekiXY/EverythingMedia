@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import timber.log.Timber
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -36,21 +37,30 @@ class SettingsRepository @Inject constructor(
 
     private val prefs = context.settingsDataStore.data
         .catch { error ->
-            if (error is IOException) emit(emptyPreferences()) else throw error
+            if (error is IOException) {
+                Timber.w(error, "Settings DataStore read failed; using defaults")
+                emit(emptyPreferences())
+            } else {
+                throw error
+            }
         }
 
     val wifiOnlyDownloads: Flow<Boolean> = prefs.map { it[wifiOnlyKey] ?: false }
         .distinctUntilChanged()
 
     /**
-     * Explicit NSFW preference. Defaults to true so installed adult/XXX addons and catalogs
-     * are never silently dropped until the user turns them off in Settings.
+     * Canonical adult/NSFW gate. Defaults to true so installed adult/XXX addons and catalogs are
+     * never silently dropped until the user turns them off. Every search/Home/Library/Continue
+     * Watching screen observes this single persistent preference for immediate updates.
      */
-    val showAdultContent: Flow<Boolean> = prefs.map { it[showAdultKey] ?: true }
+    val adultContentEnabled: Flow<Boolean> = prefs.map { it[showAdultKey] ?: true }
         .distinctUntilChanged()
 
+    /** Legacy/UI alias for [adultContentEnabled]. */
+    val showAdultContent: Flow<Boolean> get() = adultContentEnabled
+
     /** Alias kept for callers that prefer the explicit allowAdultContent name. */
-    val allowAdultContent: Flow<Boolean> get() = showAdultContent
+    val allowAdultContent: Flow<Boolean> get() = adultContentEnabled
 
     /**
      * Persistent per-catalog hidden keys in `${addonId}:${type}:${catalogId}` form. Catalogs
@@ -100,12 +110,15 @@ class SettingsRepository @Inject constructor(
         }
     }
 
-    suspend fun setShowAdultContent(enabled: Boolean) {
+    suspend fun setAdultContentEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[showAdultKey] = enabled }
     }
 
+    /** Legacy alias for [setAdultContentEnabled]. */
+    suspend fun setShowAdultContent(enabled: Boolean) = setAdultContentEnabled(enabled)
+
     /** Alias matching the explicit preference name used by Settings/backup callers. */
-    suspend fun setAllowAdultContent(enabled: Boolean) = setShowAdultContent(enabled)
+    suspend fun setAllowAdultContent(enabled: Boolean) = setAdultContentEnabled(enabled)
 
     suspend fun setHomeCatalogVisible(key: String, visible: Boolean) {
         context.settingsDataStore.edit { values ->

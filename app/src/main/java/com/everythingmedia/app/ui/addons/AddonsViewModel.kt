@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import timber.log.Timber
 import javax.inject.Inject
 
 data class PresetInstallState(
@@ -103,7 +104,8 @@ class AddonsViewModel @Inject constructor(
                 repoDao.insert(entity)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Repo insert failed id=%s reason=%s", id, e.message)
             }
         }
         return true
@@ -115,7 +117,8 @@ class AddonsViewModel @Inject constructor(
                 repoDao.deleteById(id)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Repo delete failed id=%s reason=%s", id, e.message)
             }
         }
     }
@@ -126,7 +129,8 @@ class AddonsViewModel @Inject constructor(
                 repoDao.update(repo.copy(isEnabled = !repo.isEnabled))
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Repo toggle failed id=%s reason=%s", repo.id, e.message)
             }
         }
     }

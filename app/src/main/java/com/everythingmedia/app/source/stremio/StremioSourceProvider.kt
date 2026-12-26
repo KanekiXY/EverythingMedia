@@ -1,6 +1,5 @@
 package com.everythingmedia.app.source.stremio
 
-import com.everythingmedia.app.BuildConfig
 import com.everythingmedia.app.domain.model.*
 import com.everythingmedia.app.source.SourceProvider
 import io.ktor.client.*
@@ -16,9 +15,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import timber.log.Timber
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.Locale
-import javax.inject.Inject
 
 class StremioSourceProvider(
     override val id: String,
@@ -45,21 +42,63 @@ class StremioSourceProvider(
                 try {
                     return@withLock json.decodeFromString<StremioManifest>(cachedManifestJson).also {
                         manifest = it
+                        Timber.d(
+                            "Manifest cache addon=%s id=%s types=%s catalogs=%d idPrefixes=%s adult=%s",
+                            name, this.id, it.types, it.catalogs.size, it.idPrefixes,
+                            StremioCatalogMapper.isManifestAdult(it, isAdult),
+                        )
                     }
-                } catch (_: Exception) {
-                    // Fall through to a network refresh if the cached snapshot is corrupt.
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(
+                        e,
+                        "Manifest cache parse failed addon=%s id=%s; refreshing network url=%s",
+                        name, this.id, manifestUrl,
+                    )
                 }
             }
-            val url = manifestUrl.ifBlank { throw IOException("Missing manifest URL") }
-            val resp = client.get(url) {
-                header("User-Agent", USER_AGENT)
+            val url = manifestUrl.ifBlank {
+                Timber.w("Manifest missing URL addon=%s id=%s", name, this.id)
+                throw IOException("Missing manifest URL")
+            }
+            val resp = try {
+                client.get(url) {
+                    header("User-Agent", USER_AGENT)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Manifest network failed addon=%s id=%s url=%s status=0", name, this.id, url)
+                throw e
             }
             if (!resp.status.isSuccess()) {
+                Timber.w(
+                    "Manifest HTTP failed addon=%s id=%s URL=%s HTTP=%d",
+                    name, this.id, url, resp.status.value,
+                )
                 throw IOException("Manifest HTTP ${resp.status.value}")
             }
-            val body = stripBom(resp.body<String>())
-            val parsed = json.decodeFromString<StremioManifest>(body)
+            val body = try {
+                stripBom(resp.body<String>())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Manifest body read failed addon=%s id=%s URL=%s HTTP=%d", name, this.id, url, resp.status.value)
+                throw e
+            }
+            val parsed = try {
+                json.decodeFromString<StremioManifest>(body)
+            } catch (e: Exception) {
+                Timber.w(e, "Manifest JSON parse failed addon=%s id=%s URL=%s HTTP=%d", name, this.id, url, resp.status.value)
+                throw e
+            }
             manifest = parsed
+            Timber.d(
+                "Manifest loaded addon=%s id=%s URL=%s HTTP=%d types=%s catalogs=%d idPrefixes=%s adult=%s",
+                name, this.id, url, resp.status.value, parsed.types, parsed.catalogs.size,
+                parsed.idPrefixes, StremioCatalogMapper.isManifestAdult(parsed, isAdult),
+            )
             parsed
         }
     }
@@ -73,72 +112,87 @@ class StremioSourceProvider(
     override suspend fun supportsResource(name: String, type: String?): Boolean {
         return try {
             val m = loadManifest()
-            m.resources.any { r ->
+            val supported = m.resources.any { r ->
                 r.name.equals(name, ignoreCase = true) &&
                     (type == null || r.types.isEmpty() || MediaTypeNormalizer.resourceTypesMatch(r.types, type))
             }
+            if (!supported) {
+                Timber.d(
+                    "Resource skipped addon=%s id=%s resource=%s type=%s reason=not-declared",
+                    this.name, this.id, name, type,
+                )
+            }
+            supported
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Resource check failed addon=%s id=%s resource=%s type=%s reason=%s",
+                this.name, this.id, name, type, e.message,
+            )
             false
+        }
+    }
+
+    override suspend fun supportsId(type: String, id: String, resource: String?): Boolean {
+        return try {
+            val m = loadManifest()
+            val resourceEntry = resource?.let { requested ->
+                m.resources.firstOrNull { resourceInfo ->
+                    resourceInfo.name.equals(requested, ignoreCase = true) &&
+                        (resourceInfo.types.isEmpty() ||
+                            MediaTypeNormalizer.resourceTypesMatch(resourceInfo.types, type))
+                }
+            }
+            val resourcePrefixes = resourceEntry?.idPrefixes?.takeIf { it.isNotEmpty() }
+            val prefixes = resourcePrefixes ?: m.idPrefixes
+            val matched = StremioIdPrefixMatcher.matches(id, prefixes)
+            if (!matched) {
+                Timber.d(
+                    "IdPrefix skipped addon=%s id=%s type=%s resource=%s prefixes=%s mediaId=%s",
+                    name, this.id, type, resource, prefixes, id,
+                )
+            }
+            matched
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "IdPrefix check failed addon=%s id=%s type=%s resource=%s reason=%s",
+                name, this.id, type, resource, e.message,
+            )
+            // Do not hide a provider solely because its manifest could not be checked.
+            true
         }
     }
 
     override suspend fun getCatalogs(): List<Catalog> {
         val m = loadManifest()
-        val manifestAdult = m.behaviorHints?.adult == true || isAdult
-        return m.catalogs.map { c ->
-            val declared = c.extra.map { it.name.lowercase() }.toSet()
-            val legacyExtras = (c.extraSupported + c.extraRequired)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .distinctBy { it.lowercase() }
-                .filterNot { it.lowercase() in declared }
-                .map { extraName ->
-                    StremioCatalogExtra(
-                        name = extraName,
-                        isRequired = c.extraRequired.any { it.equals(extraName, ignoreCase = true) },
-                    )
-                }
-            val extras = c.extra + legacyExtras
-            Catalog(
-                id = c.id,
-                name = c.name?.takeIf { it.isNotBlank() } ?: c.id,
-                type = c.type,
-                extra = extras.distinctBy { it.name.lowercase() }.map {
-                    CatalogExtra(it.name, it.isRequired, it.options ?: emptyList())
-                },
-                addonId = id,
-                genres = c.genres,
-                isAdult = manifestAdult ||
-                    c.behaviorHints?.adult == true ||
-                    MediaTypeNormalizer.isAdultType(c.type),
-            )
-        }
+        val catalogs = StremioCatalogMapper.toCatalogs(m, addonId = id, addonIsAdult = isAdult)
+        Timber.d(
+            "Catalogs addon=%s id=%s count=%d adult=%d types=%s catalogs=%s",
+            name, this.id, catalogs.size, catalogs.count { it.isAdult }, m.types,
+            catalogs.joinToString(",") { "${it.type}/${it.id}" },
+        )
+        return catalogs
     }
 
     override suspend fun getCatalogItems(catalog: Catalog, extras: Map<String, String>): List<MediaItem> {
         val parsed = requestCatalog(catalog, extras)
-        return parsed.metas.mapNotNull { StremioMediaMapper.toMediaItem(it, id, name, catalog) }
+        val mapped = parsed.metas.mapNotNull { StremioMediaMapper.toMediaItem(it, id, name, catalog) }
+        val dropped = parsed.metas.size - mapped.size
+        Timber.d(
+            "CatalogItems addon=%s id=%s catalog=%s type=%s extras=%s raw=%d mapped=%d dropped=%d adult=%d",
+            name, this.id, catalog.id, catalog.type, extras, parsed.metas.size, mapped.size, dropped,
+            mapped.count { it.isAdultContent },
+        )
+        return mapped
     }
 
-    private fun buildCatalogUrl(catalog: Catalog, extras: Map<String, String>): String {
-        val base = baseUrl()
-        val extraPath = if (extras.isEmpty()) {
-            ""
-        } else {
-            "/" + extras.toSortedMap().entries.joinToString("&") { (key, value) ->
-                "${encodePathSegment(key)}=${encodePathSegment(value)}"
-            }
-        }
-        return "$base/catalog/${encodePathSegment(catalog.type)}/${encodePathSegment(catalog.id)}$extraPath.json"
-    }
-
-    private fun encodePathSegment(value: String): String =
-        URLEncoder.encode(value, Charsets.UTF_8.name())
-            .replace("+", "%20")
-            // Colons are valid path/query characters and are ubiquitous in Stremio ids ("tt123:1:2").
-            .replace("%3A", ":")
+    internal fun buildCatalogUrl(catalog: Catalog, extras: Map<String, String>): String =
+        StremioUrlBuilder.catalogUrl(baseUrl(), catalog, extras)
 
     private suspend fun requestCatalog(catalog: Catalog, extras: Map<String, String>): StremioCatalogResponse {
         val url = buildCatalogUrl(catalog, extras)
@@ -149,16 +203,19 @@ class StremioSourceProvider(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) {
-                Timber.d("Catalog addon=%s catalog=%s HTTP 0 url=%s metas=0", id, catalog.id, url)
-            }
+            Timber.w(
+                e,
+                "Catalog request failed addon=%s id=%s catalog=%s type=%s HTTP=0 url=%s metas=0 reason=%s",
+                name, this.id, catalog.id, catalog.type, url, e.message,
+            )
             throw e
         }
         val status = resp.status.value
         if (!resp.status.isSuccess()) {
-            if (BuildConfig.DEBUG) {
-                Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=0", id, catalog.id, status, url)
-            }
+            Timber.w(
+                "Catalog HTTP failed addon=%s id=%s catalog=%s type=%s HTTP=%d url=%s metas=0",
+                name, this.id, catalog.id, catalog.type, status, url,
+            )
             throw IOException("Catalog HTTP $status")
         }
         val body = try {
@@ -166,115 +223,272 @@ class StremioSourceProvider(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) {
-                Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=0", id, catalog.id, status, url)
-            }
+            Timber.w(
+                e,
+                "Catalog body read failed addon=%s id=%s catalog=%s type=%s HTTP=%d url=%s metas=0",
+                name, this.id, catalog.id, catalog.type, status, url,
+            )
             throw e
         }
         val parsed = try {
             json.decodeFromString<StremioCatalogResponse>(body)
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) {
-                Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=0 (parse error)", id, catalog.id, status, url)
-            }
+            Timber.w(
+                e,
+                "Catalog JSON parse failed addon=%s id=%s catalog=%s type=%s HTTP=%d url=%s metas=0",
+                name, this.id, catalog.id, catalog.type, status, url,
+            )
             throw e
         }
-        if (BuildConfig.DEBUG) {
-            Timber.d("Catalog addon=%s catalog=%s HTTP %d url=%s metas=%d", id, catalog.id, status, url, parsed.metas.size)
-        }
+        Timber.d(
+            "Catalog HTTP addon=%s id=%s catalog=%s type=%s HTTP=%d url=%s metas=%d",
+            name, this.id, catalog.id, catalog.type, status, url, parsed.metas.size,
+        )
         return parsed
     }
 
     override suspend fun getMeta(type: String, id: String): MediaMeta? {
-        val url = "${baseUrl()}/meta/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        val url = StremioUrlBuilder.metaUrl(baseUrl(), type, id)
         return try {
             val resp = client.get(url) {
                 header("User-Agent", USER_AGENT)
             }
-            if (!resp.status.isSuccess()) return null
+            val status = resp.status.value
+            if (!resp.status.isSuccess()) {
+                Timber.d(
+                    "Meta HTTP addon=%s id=%s type=%s mediaId=%s HTTP=%d url=%s",
+                    name, this.id, type, id, status, url,
+                )
+                return null
+            }
             val parsed = json.decodeFromString<StremioMetaResponse>(stripBom(resp.body<String>()))
-            parsed.meta?.let { StremioMediaMapper.toMediaMeta(it) }
+            val mapped = parsed.meta?.let {
+                StremioMediaMapper.toMediaMeta(it, requestedType = type, requestedId = id)
+            }?.let { meta ->
+                meta.copy(
+                    // The requested type is the exact catalog/addon type used for this
+                    // successful lookup; preserve it for subsequent stream/episode requests.
+                    rawType = type.ifBlank { meta.rawType },
+                    isAdult = meta.isAdult || isAdult || MediaTypeNormalizer.isAdultType(type),
+                )
+            }
+            Timber.d(
+                "Meta addon=%s id=%s type=%s mediaId=%s HTTP=%d url=%s found=%s rawType=%s",
+                name, this.id, type, id, status, url, mapped != null, mapped?.rawType,
+            )
+            mapped
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Meta failed addon=%s id=%s type=%s mediaId=%s HTTP=0 url=%s reason=%s",
+                name, this.id, type, id, url, e.message,
+            )
             null
         }
     }
 
     override suspend fun getStreams(type: String, id: String): List<StreamLink> {
-        val url = "${baseUrl()}/stream/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        val url = StremioUrlBuilder.streamUrl(baseUrl(), type, id)
         return try {
             val resp = client.get(url) {
                 header("User-Agent", USER_AGENT)
             }
-            if (!resp.status.isSuccess()) return emptyList()
+            val status = resp.status.value
+            if (!resp.status.isSuccess()) {
+                Timber.d(
+                    "Streams HTTP addon=%s id=%s type=%s mediaId=%s HTTP=%d url=%s streams=0",
+                    name, this.id, type, id, status, url,
+                )
+                return emptyList()
+            }
             val parsed = json.decodeFromString<StremioStreamResponse>(stripBom(resp.body<String>()))
-            parsed.streams.mapIndexed { index, stream -> stream.toStreamLink(index, id, name) }
+            val streams = parsed.streams.mapIndexed { index, stream ->
+                stream.toStreamLink(index, this.id, name)
+            }
+            Timber.d(
+                "Streams addon=%s id=%s type=%s mediaId=%s HTTP=%d url=%s streams=%d",
+                name, this.id, type, id, status, url, streams.size,
+            )
+            streams
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Streams failed addon=%s id=%s type=%s mediaId=%s HTTP=0 url=%s reason=%s",
+                name, this.id, type, id, url, e.message,
+            )
             emptyList()
         }
     }
 
     override suspend fun getSubtitles(type: String, id: String, videoId: String?): List<Subtitle> {
         val pathId = videoId ?: id
-        val url = "${baseUrl()}/subtitles/${encodePathSegment(type)}/${encodePathSegment(pathId)}.json"
+        val url = StremioUrlBuilder.subtitlesUrl(baseUrl(), type, pathId)
         return try {
             val resp = client.get(url) {
                 header("User-Agent", USER_AGENT)
             }
-            if (!resp.status.isSuccess()) return emptyList()
-            val parsed = json.decodeFromString<StremioSubtitleResponse>(stripBom(resp.body<String>()))
-            parsed.subtitles.mapNotNull { s ->
-                val subUrl = s.url ?: return@mapNotNull null
-                Subtitle(id = s.id ?: "", lang = s.lang ?: "", url = subUrl, label = s.lang)
+            val status = resp.status.value
+            if (!resp.status.isSuccess()) {
+                Timber.d(
+                    "Subtitles HTTP addon=%s id=%s type=%s pathId=%s HTTP=%d url=%s subtitles=0",
+                    name, this.id, type, pathId, status, url,
+                )
+                return emptyList()
             }
+            val parsed = json.decodeFromString<StremioSubtitleResponse>(stripBom(resp.body<String>()))
+            val subtitles = parsed.subtitles.mapNotNull { s ->
+                val subUrl = s.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                Subtitle(
+                    id = s.id ?: "",
+                    lang = s.lang?.takeIf { it.isNotBlank() } ?: "und",
+                    url = subUrl,
+                    label = s.lang?.takeIf { it.isNotBlank() },
+                )
+            }
+            Timber.d(
+                "Subtitles addon=%s id=%s type=%s pathId=%s HTTP=%d url=%s subtitles=%d",
+                name, this.id, type, pathId, status, url, subtitles.size,
+            )
+            subtitles
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Subtitles failed addon=%s id=%s type=%s pathId=%s HTTP=0 url=%s reason=%s",
+                name, this.id, type, pathId, url, e.message,
+            )
             emptyList()
         }
     }
 
     override suspend fun search(query: String, type: String?): List<MediaItem> {
-        // Stremio search is via any catalog that declares a "search" extra.
+        // Stremio search is via any catalog that declares a "search" extra (required or optional).
         val catalogs = try {
             getCatalogs()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) {
-                Timber.d(e, "Search addon=%s manifest/catalogs failed", id)
-            }
+            Timber.w(
+                e,
+                "Search skipped addon=%s id=%s query=\"%s\" type=%s reason=manifest-or-catalog-failed (%s)",
+                name, this.id, query, type, e.message,
+            )
             return emptyList()
         }
-        val searchable = catalogs.filter { catalog ->
-            catalogMatchesType(catalog, type) &&
-                catalog.extra.any { it.name.equals("search", ignoreCase = true) }
+        val declaredSearch = catalogs.filter { catalog ->
+            catalog.extra.any { it.name.equals("search", ignoreCase = true) }
         }
-        if (BuildConfig.DEBUG && searchable.isEmpty()) {
-            Timber.d("Search addon=%s no catalog with search extra for type=%s", id, type)
+        // Prefer catalogs that explicitly declare the `search` extra (required or optional).
+        // Only fall back to undeclared catalogs when an older addon exposes no search extra at
+        // all, and then only those whose required extras can be satisfied with defaults.
+        val searchCapable = if (declaredSearch.isNotEmpty()) {
+            declaredSearch
+        } else {
+            catalogs.filter { catalog ->
+                catalog.extra.none { extra ->
+                    extra.isRequired &&
+                        !extra.name.equals("search", ignoreCase = true) &&
+                        !extra.name.equals("skip", ignoreCase = true) &&
+                        extra.options.none { it.isNotBlank() }
+                }
+            }
         }
-        if (searchable.isEmpty()) return emptyList()
+        val nonSearch = catalogs - searchCapable.toSet()
+        if (nonSearch.isNotEmpty()) {
+            Timber.d(
+                "Search skipped catalogs addon=%s id=%s query=\"%s\" type=%s skipped=%s reason=no-search-extra",
+                name, this.id, query, type, nonSearch.joinToString(",") { "${it.type}/${it.id}" },
+            )
+        }
+        val typeRejected = searchCapable.filterNot { catalogMatchesType(it, type) }
+        if (typeRejected.isNotEmpty()) {
+            Timber.d(
+                "Search skipped catalogs addon=%s id=%s query=\"%s\" type=%s skipped=%s reason=type-mismatch",
+                name, this.id, query, type, typeRejected.joinToString(",") { "${it.type}/${it.id}" },
+            )
+        }
+        val typeMatched = searchCapable.filter { catalogMatchesType(it, type) }
+        if (typeMatched.isEmpty()) {
+            Timber.d(
+                "Search skipped addon=%s id=%s query=\"%s\" type=%s reason=no-searchable-catalog",
+                name, this.id, query, type,
+            )
+            return emptyList()
+        }
+        val prepared = typeMatched.mapNotNull { catalog ->
+            val extras = buildSearchExtras(catalog, query)
+            if (extras == null) {
+                Timber.d(
+                    "Search skipped catalog addon=%s id=%s catalog=%s type=%s query=\"%s\" reason=required-extra-unsatisfied",
+                    name, this.id, catalog.id, catalog.type, query,
+                )
+                null
+            } else {
+                catalog to extras
+            }
+        }
+        if (prepared.isEmpty()) {
+            Timber.d(
+                "Search skipped addon=%s id=%s query=\"%s\" type=%s reason=no-satisfiable-catalog",
+                name, this.id, query, type,
+            )
+            return emptyList()
+        }
         // Search every matching catalog concurrently instead of waiting for each request in turn.
-        return coroutineScope {
-            searchable.map { catalog ->
+        val results = coroutineScope {
+            prepared.map { (catalog, extras) ->
                 async {
-                    val extras = mapOf("search" to query)
+                    Timber.d(
+                        "Search request addon=%s id=%s catalog=%s type=%s query=\"%s\" extraKeys=%s url=%s",
+                        name, this@StremioSourceProvider.id, catalog.id, catalog.type, query,
+                        extras.keys, buildCatalogUrl(catalog, extras),
+                    )
                     try {
                         getCatalogItems(catalog, extras)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        if (BuildConfig.DEBUG) {
-                            Timber.d(e, "Search addon=%s catalog=%s url=%s failed", id, catalog.id, buildCatalogUrl(catalog, extras))
-                        }
+                        Timber.w(
+                            e,
+                            "Search catalog failed addon=%s id=%s catalog=%s type=%s query=\"%s\" url=%s reason=%s",
+                            this@StremioSourceProvider.name, this@StremioSourceProvider.id, catalog.id, catalog.type, query, buildCatalogUrl(catalog, extras), e.message,
+                        )
                         emptyList()
                     }
                 }
             }.awaitAll().flatten()
         }
+        Timber.d(
+            "Search done addon=%s id=%s query=\"%s\" type=%s catalogs=%d raw=%d adult=%d",
+            name, this.id, query, type, prepared.size, results.size, results.count { it.isAdultContent },
+        )
+        return results
+    }
+
+    /**
+     * Builds the Stremio path extras for a catalog search. Always sends `search=<query>` and
+     * fills any other *required* extra with a deterministic default (`skip=0` or the first
+     * declared option, e.g. `genre=All`). Optional extras are omitted.
+     */
+    internal fun buildSearchExtras(catalog: Catalog, query: String): Map<String, String>? {
+        val extras = linkedMapOf("search" to query)
+        catalog.extra.forEach { extra ->
+            val extraName = extra.name.trim()
+            if (extraName.isEmpty() || extraName.equals("search", ignoreCase = true)) return@forEach
+            if (!extra.isRequired) return@forEach
+            val value = when {
+                extraName.equals("skip", ignoreCase = true) -> "0"
+                else -> extra.options.firstOrNull { it.isNotBlank() }
+            }
+            if (value == null) return null
+            extras[extraName] = value
+        }
+        return extras
     }
 
     private fun catalogMatchesType(catalog: Catalog, requestedType: String?): Boolean =
@@ -295,7 +509,8 @@ class StremioSourceProvider(
             true
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(e, "Health check failed addon=%s id=%s url=%s reason=%s", name, this.id, manifestUrl, e.message)
             false
         }
     }
@@ -489,18 +704,35 @@ class StremioSourceProvider(
             )
         }
 
-        fun fromAddon(addon: com.everythingmedia.app.data.local.db.AddonEntity, client: HttpClient, json: Json): StremioSourceProvider =
-            StremioSourceProvider(
+        fun fromAddon(addon: com.everythingmedia.app.data.local.db.AddonEntity, client: HttpClient, json: Json): StremioSourceProvider {
+            val manifestAdult = if (addon.manifestJson.isNotBlank()) {
+                try {
+                    StremioCatalogMapper.isManifestAdult(
+                        json.decodeFromString<StremioManifest>(addon.manifestJson)
+                    )
+                } catch (e: Exception) {
+                    Timber.w(
+                        e,
+                        "Addon manifest adult check failed addon=%s id=%s url=%s reason=%s",
+                        addon.name, addon.id, addon.manifestUrl, e.message,
+                    )
+                    false
+                }
+            } else {
+                false
+            }
+            return StremioSourceProvider(
                 id = addon.id,
                 name = addon.name,
                 manifestUrl = addon.manifestUrl,
                 baseUrlStored = addon.baseUrl,
                 priority = addon.priority,
                 isEnabled = addon.isEnabled,
-                isAdult = addon.isAdult,
+                isAdult = addon.isAdult || manifestAdult,
                 client = client,
                 json = json,
                 cachedManifestJson = addon.manifestJson,
             )
+        }
     }
 }

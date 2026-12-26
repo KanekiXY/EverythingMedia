@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import timber.log.Timber
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
@@ -145,7 +146,8 @@ class PlayerViewModel @Inject constructor(
                 settingsRepository.setVideoOrientation(mode)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Timber.w(e, "Set video orientation failed reason=%s", e.message)
             }
         }
     }
@@ -168,9 +170,12 @@ class PlayerViewModel @Inject constructor(
         mediaId: String?,
         mediaType: String?,
         providerId: String?,
+        rawType: String? = null,
     ): Result<List<Episode>> {
         if (mediaId.isNullOrBlank()) return Result.failure(IllegalStateException("Missing media id"))
-        val type = mediaType?.takeIf { it.isNotBlank() } ?: "series"
+        val type = rawType?.takeIf { it.isNotBlank() }
+            ?: mediaType?.takeIf { it.isNotBlank() }
+            ?: "series"
         val cacheKey = "$type|$mediaId"
         episodesCache[cacheKey]?.let { return Result.success(it) }
         return try {
@@ -178,17 +183,27 @@ class PlayerViewModel @Inject constructor(
             if (enabled.isEmpty()) {
                 return Result.failure(IllegalStateException("No sources are enabled"))
             }
-            val preferred = enabled.firstOrNull { it.id == providerId }
-            val withMeta = try {
+            val ordered = try {
                 withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
-                    sourceManager.getProvidersWithResource("meta", type)
-                } ?: emptyList()
+                    sourceManager.getProvidersFor("meta", type, mediaId, providerId.orEmpty())
+                } ?: run {
+                    Timber.w(
+                        "Player meta lookup timeout type=%s mediaId=%s providerId=%s",
+                        type, mediaId, providerId,
+                    )
+                    enabled
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                emptyList()
+            } catch (e: Exception) {
+                Timber.w(
+                    e,
+                    "Player meta lookup failed type=%s mediaId=%s reason=%s",
+                    type, mediaId, e.message,
+                )
+                enabled
             }
-            val ordered = (listOfNotNull(preferred) + withMeta + enabled)
+            val candidates = ordered.ifEmpty { enabled }
                 .distinctBy { it.id }
                 .take(MAX_EPISODE_PROVIDERS)
             // Query candidate meta providers concurrently and return as soon as the first one
@@ -198,16 +213,28 @@ class PlayerViewModel @Inject constructor(
                 supervisorScope {
                     val result = CompletableDeferred<List<Episode>>()
                     val lock = Any()
-                    var remaining = ordered.size
-                    ordered.forEach { provider ->
+                    var remaining = candidates.size
+                    candidates.forEach { provider ->
                         launch(Dispatchers.IO) {
                             val found = try {
                                 withTimeoutOrNull(META_TIMEOUT_MS) {
                                     sourceManager.getMeta(provider, type, mediaId)?.videos
+                                }.also { timedOut ->
+                                    if (timedOut == null) {
+                                        Timber.w(
+                                            "Player meta timeout addon=%s type=%s mediaId=%s timeoutMs=%d",
+                                            provider.name, type, mediaId, META_TIMEOUT_MS,
+                                        )
+                                    }
                                 }?.takeIf { it.isNotEmpty() }
                             } catch (e: CancellationException) {
                                 throw e
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                Timber.w(
+                                    e,
+                                    "Player meta provider failed addon=%s type=%s mediaId=%s reason=%s",
+                                    provider.name, type, mediaId, e.message,
+                                )
                                 null
                             }
                             if (found != null) {
@@ -221,7 +248,7 @@ class PlayerViewModel @Inject constructor(
                             }
                         }
                     }
-                    if (ordered.isEmpty()) {
+                    if (candidates.isEmpty()) {
                         emptyList()
                     } else {
                         // Return immediately once any provider yields episodes instead of waiting
@@ -233,6 +260,7 @@ class PlayerViewModel @Inject constructor(
                 }
             }.orEmpty()
             if (videos.isEmpty()) {
+                Timber.d("Player meta no episodes type=%s mediaId=%s providers=%d", type, mediaId, candidates.size)
                 Result.failure(IllegalStateException("No episodes found for this title"))
             } else {
                 episodesCache[cacheKey] = videos
@@ -241,6 +269,7 @@ class PlayerViewModel @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Timber.w(e, "Player episodes load failed type=%s mediaId=%s reason=%s", type, mediaId, e.message)
             Result.failure(e)
         }
     }
@@ -255,11 +284,14 @@ class PlayerViewModel @Inject constructor(
         mediaId: String?,
         mediaType: String?,
         providerId: String?,
+        rawType: String? = null,
     ): Result<List<StreamQualityOption>> {
         if (mediaId.isNullOrBlank()) {
             return Result.failure(IllegalStateException("Missing media id"))
         }
-        val type = mediaType?.takeIf { it.isNotBlank() } ?: "series"
+        val type = rawType?.takeIf { it.isNotBlank() }
+            ?: mediaType?.takeIf { it.isNotBlank() }
+            ?: "series"
         val cacheKey = "${providerId.orEmpty()}|$type|$mediaId|${episode.id}"
         val deferred = qualityMutex.withLock {
             qualityCache[cacheKey]?.let { return Result.success(it) }
@@ -293,18 +325,23 @@ class PlayerViewModel @Inject constructor(
         preferredProviderId: String?,
     ): Result<List<StreamQualityOption>> {
         val providers = try {
-            val withStreams = withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
-                sourceManager.getProvidersWithResource("stream", type)
-            } ?: emptyList()
-            val candidates = withStreams.ifEmpty { sourceManager.getEnabled() }
-            if (!preferredProviderId.isNullOrBlank()) {
-                candidates.sortedBy { if (it.id == preferredProviderId) 0 else 1 }
-            } else {
-                candidates
+            withTimeoutOrNull(PROVIDER_LOOKUP_TIMEOUT_MS) {
+                sourceManager.getProvidersFor("stream", type, videoId, preferredProviderId.orEmpty())
+            } ?: run {
+                Timber.w(
+                    "Player stream lookup timeout type=%s mediaId=%s videoId=%s providerId=%s",
+                    type, mediaId, videoId, preferredProviderId,
+                )
+                sourceManager.getEnabled()
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(
+                e,
+                "Player stream lookup failed type=%s mediaId=%s videoId=%s reason=%s",
+                type, mediaId, videoId, e.message,
+            )
             sourceManager.getEnabled()
         }
         if (providers.isEmpty()) {
@@ -317,10 +354,22 @@ class PlayerViewModel @Inject constructor(
                     val result = try {
                         withTimeoutOrNull(STREAM_TIMEOUT_MS) {
                             sourceManager.getStreams(provider, type, videoId)
+                        }.also { timedOut ->
+                            if (timedOut == null) {
+                                Timber.w(
+                                    "Player stream timeout addon=%s type=%s videoId=%s timeoutMs=%d",
+                                    provider.name, type, videoId, STREAM_TIMEOUT_MS,
+                                )
+                            }
                         } ?: emptyList()
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Timber.w(
+                            e,
+                            "Player stream provider failed addon=%s type=%s videoId=%s reason=%s",
+                            provider.name, type, videoId, e.message,
+                        )
                         emptyList()
                     }
                     result.forEach { stream ->
@@ -353,7 +402,8 @@ class PlayerViewModel @Inject constructor(
             watchProgressDao.get(mediaId, episodeId)?.positionMs?.coerceAtLeast(0L) ?: 0L
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Timber.w(e, "Resume position read failed mediaId=%s reason=%s", mediaId, e.message)
             0L
         }
     }
@@ -368,6 +418,8 @@ class PlayerViewModel @Inject constructor(
             poster = payload.poster,
             mediaType = payload.mediaType.orEmpty(),
             providerId = payload.providerId.orEmpty(),
+            rawType = payload.rawType.orEmpty(),
+            isAdult = payload.isAdult,
         )
     }
 
