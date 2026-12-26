@@ -154,7 +154,9 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch {
             var lastSignature: String? = null
             sourceManager.providers.collect { providers ->
-                val signature = providers.map { it.id }.sorted().joinToString(",")
+                // Length-prefixed signature: no concatenation of ids can collide with a single
+                // id containing the delimiter (addon URLs can contain commas in query strings).
+                val signature = StreamResolution.setSignature(providers.map { it.id })
                 if (lastSignature != null && signature != lastSignature) {
                     providerGeneration++
                     episodesCache.clear()
@@ -232,9 +234,11 @@ class PlayerViewModel @Inject constructor(
                 )
                 enabled
             }
+            // Query every eligible candidate provider concurrently and return as soon as the
+            // first one yields episodes (or all fail), bounded by one shared deadline so a slow
+            // addon can never stall the drawer for its full timeout budget. No provider is
+            // skipped or capped out.
             val candidates = ordered.ifEmpty { enabled }
-                .distinctBy { it.id }
-                .take(MAX_EPISODE_PROVIDERS)
             // Query candidate meta providers concurrently and return as soon as the first one
             // yields episodes (or all fail), bounded by one shared deadline so a slow addon can
             // never stall the drawer for its full timeout budget.
@@ -444,6 +448,5 @@ class PlayerViewModel @Inject constructor(
         private const val META_TOTAL_TIMEOUT_MS = 10_000L
         private const val STREAM_TIMEOUT_MS = 6_000L
         private const val PROVIDER_LOOKUP_TIMEOUT_MS = 4_000L
-        private const val MAX_EPISODE_PROVIDERS = 6
     }
 }

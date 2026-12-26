@@ -16,8 +16,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * Guarantees:
  * - Every eligible provider is queried independently in parallel with its own timeout; one slow,
  *   empty, or failing addon can never cancel or clear another addon's results.
- * - Results are partitioned per provider instance id, never keyed by addon name, host, infoHash,
- *   or media id alone, so duplicate configs of the same addon family cannot collide.
+ * - Results are partitioned per provider instance, never keyed by addon name, host, infoHash,
+ *   or media id alone, so duplicate configs of the same addon family cannot collide. When two
+ *   provider instances happen to share an instance id, their partitions are disambiguated
+ *   deterministically instead of merging or dropping either one.
  * - Deduplication is scoped: exact duplicates are collapsed only within one provider instance
  *   and only when truly identical (content + headers + behavior hints); cross-provider matches
  *   are always retained as separate selectable variants.
@@ -45,6 +47,8 @@ object StreamResolution {
         val failed: Int = 0,
         val rawTotal: Int = 0,
         val dedupTotal: Int = 0,
+        /** Per-addon outcome in the queried order, for the picker's diagnostics breakdown. */
+        val details: List<AddonFetchResult> = emptyList(),
     )
 
     /** Result of a multi-provider stream fetch: merged stream list plus diagnostics. */
@@ -62,7 +66,19 @@ object StreamResolution {
 
     /** Stable per-instance identity of the addon that returned a stream. */
     fun providerKeyOf(stream: StreamLink): String =
-        stream.providerId.ifBlank { stream.providerName }
+        stream.providerId.ifBlank { stream.providerName.ifBlank { "addon" } }
+
+    /**
+     * Unambiguous signature of a provider set. Length-prefixes each id so no concatenation of
+     * ids can ever collide with a single id containing the join delimiter (addon URLs routinely
+     * contain commas in their query strings). `["a,b"]` and `["a", "b"]` produce different
+     * signatures, so cache keys and generations built from it can never mix provider sets.
+     */
+    fun setSignature(ids: Iterable<String>): String {
+        val sorted = ids.filter { it.isNotBlank() }.sorted()
+        if (sorted.isEmpty()) return "0"
+        return sorted.joinToString(separator = "|") { "${it.length}:$it" }
+    }
 
     /**
      * Stable stream identity for UI keys/selection/handoff:
@@ -136,19 +152,40 @@ object StreamResolution {
     fun sort(streams: List<StreamLink>, sort: StreamSort = StreamSort.BEST_QUALITY): List<StreamLink> =
         StreamQualityParser.sort(streams, sort)
 
-    /** Ordered provider chips (by deterministic stream order) with per-provider stream counts. */
+    /** Ordered provider chips (by addon priority, then label) with per-provider stream counts. */
     fun groupProviders(streams: List<StreamLink>): List<ProviderChip> {
         val sorted = sort(streams)
-        return sorted
-            .groupBy { providerKeyOf(it) }
-            .map { (key, list) ->
-                val first = list.first()
-                ProviderChip(
-                    key = key,
-                    label = first.providerName.ifBlank { key.ifBlank { "Addon" } },
-                    count = list.size,
-                )
+        val grouped = LinkedHashMap<String, MutableList<StreamLink>>()
+        sorted.forEach { stream ->
+            grouped.getOrPut(providerKeyOf(stream)) { mutableListOf() }.add(stream)
+        }
+        val chips = grouped.map { (key, list) ->
+            val first = list.first()
+            ProviderChip(
+                key = key,
+                label = first.providerName.ifBlank { key.ifBlank { "Addon" } },
+                count = list.size,
+            )
+        }.sortedWith(
+            compareBy<ProviderChip> { chip ->
+                grouped.getValue(chip.key).first().providerPriority
+            }.thenBy { it.label.lowercase() }.thenBy { it.key },
+        )
+        // Two configs of the same addon family share a display name (e.g. two "Torrentio TB"
+        // instances); disambiguate their chips with the transport host so every responding
+        // provider stays individually identifiable and selectable.
+        val labelCounts = chips.groupingBy { it.label }.eachCount()
+        return chips.map { chip ->
+            if ((labelCounts[chip.label] ?: 0) > 1) {
+                val host = grouped.getValue(chip.key).first().transportUrl
+                    .substringAfter("://", missingDelimiterValue = "")
+                    .substringBefore('/')
+                    .takeIf { it.isNotBlank() }
+                chip.copy(label = chip.label + (host?.let { " \u00b7 $it" } ?: " \u00b7 ${chip.key}"))
+            } else {
+                chip
             }
+        }
     }
 
     /**
@@ -171,9 +208,14 @@ object StreamResolution {
 
     /**
      * Queries [providers] concurrently (one coroutine per provider, each bounded by
-     * [perAddonTimeoutMs]), partitions the raw results per provider instance id, then returns
+     * [perAddonTimeoutMs]), partitions the raw results per provider instance, then returns
      * the non-destructively deduplicated, deterministically sorted stream list plus per-request
      * diagnostics.
+     *
+     * Partitioning is keyed by the provider *instance*, not by name/host/hash/media id. When two
+     * distinct provider instances share the same instance id (defensive: the installer normally
+     * guarantees unique URL-based ids), their partitions are deterministically disambiguated and
+     * their stream ids re-stamped, so neither instance is dropped or merged into the other.
      *
      * @param fetch called once per provider; exceptions other than cancellation are converted
      *   into per-provider errors instead of failing the whole batch.
@@ -197,12 +239,28 @@ object StreamResolution {
         if (providers.isEmpty()) {
             return FetchOutcome(emptyList(), FetchDiagnostics(providersQueried = 0))
         }
+        // Deterministic, collision-proof partition keys computed synchronously before any
+        // coroutine runs: identical provider objects share one partition; distinct instances
+        // that happen to share an id get `#2`, `#3`, ... suffixes in queried order.
+        val baseIdOf = HashMap<SourceProvider, String>()
+        val partitionKeyOf = HashMap<SourceProvider, String>()
+        val idCounts = HashMap<String, Int>()
+        providers.forEach { provider ->
+            val base = provider.id.ifBlank { provider.name.ifBlank { "addon" } }
+            baseIdOf[provider] = base
+            val count = (idCounts[base] ?: 0) + 1
+            idCounts[base] = count
+            partitionKeyOf.putIfAbsent(provider, if (count == 1) base else "$base#$count")
+        }
+        val queryIndex = HashMap<SourceProvider, Int>()
+        providers.forEachIndexed { index, provider -> queryIndex.putIfAbsent(provider, index) }
         val partitions = LinkedHashMap<String, LinkedHashMap<String, StreamLink>>()
         val responded = AtomicInteger()
         val empty = AtomicInteger()
         val timedOut = AtomicInteger()
         val failed = AtomicInteger()
         val rawTotal = AtomicInteger()
+        val detailSlots = arrayOfNulls<AddonFetchResult>(providers.size)
         coroutineScope {
             providers.forEach { provider ->
                 launch {
@@ -246,20 +304,30 @@ object StreamResolution {
                         emptyList()
                     }
                     if (!isCurrentRequest()) return@launch
+                    val partitionKey = partitionKeyOf.getValue(provider)
+                    // Distinct instances sharing one id get their stream ids re-stamped with the
+                    // partition suffix so row keys and selection UIDs stay unique even then.
+                    val colliding = idCounts.getValue(baseIdOf.getValue(provider)) > 1
+                    val disambiguator = partitionKey.substringAfter('#', missingDelimiterValue = "")
                     val kept: Int
                     val snapshot: List<StreamLink>
                     synchronized(partitions) {
-                        val providerPartition = partitions.getOrPut(provider.id.ifBlank { provider.name }) {
-                            LinkedHashMap()
-                        }
+                        val providerPartition = partitions.getOrPut(partitionKey) { LinkedHashMap() }
                         raw.forEach { stream ->
-                            val key = identity(stream)
+                            val stamped = if (colliding && disambiguator.isNotEmpty()) {
+                                stream.copy(
+                                    id = (stream.id.ifBlank { canonicalKey(stream) }) + "#$disambiguator"
+                                )
+                            } else {
+                                stream
+                            }
+                            val key = identity(stamped)
                             val existing = providerPartition[key]
-                            if (existing == null || score(stream) > score(existing)) {
-                                providerPartition[key] = stream
+                            if (existing == null || score(stamped) > score(existing)) {
+                                providerPartition[key] = stamped
                             }
                         }
-                        kept = raw.size
+                        kept = providerPartition.size
                         rawTotal.addAndGet(raw.size)
                         snapshot = sort(partitions.values.flatMap { it.values })
                     }
@@ -269,17 +337,19 @@ object StreamResolution {
                         raw.isEmpty() -> empty.incrementAndGet()
                         else -> responded.incrementAndGet()
                     }
+                    val addonResult = AddonFetchResult(
+                        addonId = provider.id.ifBlank { provider.name },
+                        addonName = provider.name,
+                        raw = raw.size,
+                        kept = kept,
+                        timedOut = didTimeOut,
+                        error = error,
+                    )
+                    queryIndex[provider]?.let { slot ->
+                        synchronized(detailSlots) { detailSlots[slot] = addonResult }
+                    }
                     if (isCurrentRequest()) {
-                        onAddonResult(
-                            AddonFetchResult(
-                                addonId = provider.id,
-                                addonName = provider.name,
-                                raw = raw.size,
-                                kept = kept,
-                                timedOut = didTimeOut,
-                                error = error,
-                            )
-                        )
+                        onAddonResult(addonResult)
                         onPublish(snapshot)
                     }
                 }
@@ -294,6 +364,7 @@ object StreamResolution {
             failed = failed.get(),
             rawTotal = rawTotal.get(),
             dedupTotal = merged.size,
+            details = detailSlots.filterNotNull(),
         )
         return FetchOutcome(streams = merged, diagnostics = diagnostics)
     }

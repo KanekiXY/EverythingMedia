@@ -9,6 +9,7 @@ import com.everythingmedia.app.domain.model.MediaType
 import com.everythingmedia.app.domain.model.SearchResultPolicy
 import com.everythingmedia.app.source.ProviderAccessPolicy
 import com.everythingmedia.app.source.SourceManager
+import com.everythingmedia.app.source.StreamResolution
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -166,7 +167,7 @@ class SearchViewModel @Inject constructor(
                 skippedAdult.joinToString(",") { "${it.name}(${it.id})" }, trimmed, type,
             )
         }
-        val providerKey = providers.joinToString(",") { it.id }
+        val providerKey = StreamResolution.setSignature(providers.map { it.id })
         val typeRequest = type?.name?.lowercase(Locale.ROOT)
         val cacheKey = "$providerKey|$trimmed|${type?.name.orEmpty()}|$showAdult"
         if (!force) {

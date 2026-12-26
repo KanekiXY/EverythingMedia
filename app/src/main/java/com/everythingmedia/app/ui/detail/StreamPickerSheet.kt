@@ -90,15 +90,7 @@ fun StreamPickerSheet(
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pick Stream", style = MaterialTheme.typography.titleLarge, color = TextPrimary, fontWeight = FontWeight.Bold)
             Text("${streams.size} streams from ${providerChips.size} provider${if (providerChips.size == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            diagnostics?.let { d ->
-                Text(
-                    "${d.responded}/${d.providersQueried} responded \u00b7 ${d.empty} empty \u00b7 " +
-                        "${d.timedOut} timed out \u00b7 ${d.failed} failed \u00b7 " +
-                        "${d.rawTotal} raw \u00b7 ${d.dedupTotal} kept",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
-                )
-            }
+            StreamDiagnostics(diagnostics)
 
             LazyColumn {
                 item {
@@ -229,6 +221,53 @@ private fun StreamRowCard(stream: StreamLink, onPlay: () -> Unit, onDownload: ()
                     enabled = playable,
                     modifier = Modifier.heightIn(min = 40.dp),
                 ) { Text("Ext. Download", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            }
+        }
+    }
+}
+
+/**
+ * Per-request diagnostic summary (visible in debug/diagnostics mode). Shows the compact
+ * queried/responded/empty/timed-out/failed counters plus an expandable per-provider breakdown
+ * so no silently skipped or dropped provider can go unnoticed.
+ */
+@Composable
+private fun StreamDiagnostics(diagnostics: StreamResolution.FetchDiagnostics?) {
+    val d = diagnostics ?: return
+    var showDetails by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "${d.responded}/${d.providersQueried} responded \u00b7 ${d.empty} empty \u00b7 " +
+                "${d.timedOut} timed out \u00b7 ${d.failed} failed \u00b7 " +
+                "${d.rawTotal} raw \u00b7 ${d.dedupTotal} kept",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+        )
+        if (d.details.isNotEmpty()) {
+            FilterChip(
+                selected = showDetails,
+                onClick = { showDetails = !showDetails },
+                label = { Text("Per-provider details") },
+            )
+            if (showDetails) {
+                d.details.forEach { result ->
+                    val status = when {
+                        result.timedOut -> "Timed out"
+                        result.error != null -> "Failed: ${result.error}"
+                        result.raw == 0 -> "Empty"
+                        result.raw != result.kept -> "${result.raw} raw \u00b7 ${result.kept} kept"
+                        else -> "${result.raw} streams"
+                    }
+                    Text(
+                        "${result.addonName.ifBlank { result.addonId.ifBlank { "Addon" } }}: $status",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (result.timedOut || result.error != null) {
+                            Color(0xFFEF4444)
+                        } else {
+                            TextSecondary
+                        },
+                    )
+                }
             }
         }
     }

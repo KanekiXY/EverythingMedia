@@ -260,6 +260,64 @@ class AddonInstallerTest {
     }
 
     @Test
+    fun query_config_manifest_urls_normalize_to_distinct_wellformed_bases() {
+        // Two Torrentio-style configs differing only in their query string must normalize to
+        // distinct addon ids (never merge into one row) with well-formed manifest/base URLs.
+        val configA = AddonUrls.normalize("https://torrentio.strem.fun/a1b2c3/manifest.json?debridoptions=none")
+        val configB = AddonUrls.normalize("https://torrentio.strem.fun/a1b2c3/manifest.json?debridoptions=rd")
+
+        assertEquals("https://torrentio.strem.fun/a1b2c3/manifest.json?debridoptions=none", configA.first)
+        assertEquals("https://torrentio.strem.fun/a1b2c3?debridoptions=none", configA.second)
+        assertEquals("https://torrentio.strem.fun/a1b2c3/manifest.json?debridoptions=rd", configB.first)
+        assertEquals("https://torrentio.strem.fun/a1b2c3?debridoptions=rd", configB.second)
+        assertTrue(configA.second != configB.second)
+        // No query ever lands mid-path or after a second "/manifest.json".
+        assertTrue(!configA.first.contains("?debridoptions=none/manifest.json"))
+        assertTrue(configA.first.lastIndexOf("/manifest.json") < configA.first.indexOf("?"))
+    }
+
+    @Test
+    fun query_config_installs_are_kept_as_distinct_addons_not_merged() = runBlocking {
+        val dao = FakeAddonDao()
+        val installer = AddonInstaller(
+            addonDao = dao,
+            json = json,
+            fetcher = ManifestFetcher { url -> ManifestFetchResult(manifest = manifest(), httpStatus = 200) },
+        )
+
+        val a = installer.install("https://torrentio.strem.fun/x/manifest.json?debridoptions=none")
+        val b = installer.install("https://torrentio.strem.fun/x/manifest.json?debridoptions=rd")
+
+        assertTrue(a.isSuccess)
+        assertTrue(b.isSuccess)
+        assertFalse(a.alreadyInstalled)
+        assertFalse(b.alreadyInstalled)
+        // Both configs survive as independent rows; neither install eats the other.
+        assertEquals(2, dao.entities.size)
+        assertTrue(a.addon!!.id != b.addon!!.id)
+    }
+
+    @Test
+    fun plain_and_path_config_urls_still_normalize_identically_to_before() {
+        assertEquals(
+            "https://example.com/addon/manifest.json" to "https://example.com/addon",
+            AddonUrls.normalize("https://Example.COM/addon/"),
+        )
+        assertEquals(
+            "https://example.com/manifest.json" to "https://example.com",
+            AddonUrls.normalize("https://example.com/manifest.json"),
+        )
+        assertEquals(
+            "https://example.com/addon/manifest.json" to "https://example.com/addon",
+            AddonUrls.normalize("https://example.com/addon/manifest.json"),
+        )
+        assertEquals(
+            "https://example.com/manifest.json" to "https://example.com",
+            AddonUrls.normalize("https://example.com"),
+        )
+    }
+
+    @Test
     fun curated_adult_presets_have_complete_metadata_and_valid_urls() {
         assertTrue(AddonPresets.adult.isNotEmpty())
         AddonPresets.adult.forEach { preset ->

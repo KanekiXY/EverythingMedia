@@ -107,9 +107,19 @@ class StremioSourceProvider(
     }
 
     private fun baseUrl(): String {
-        if (baseUrlStored.isNotBlank()) return baseUrlStored.trimEnd('/')
-        val stripped = manifestUrl.trimEnd('/').removeSuffix("/manifest.json").removeSuffix("manifest.json").trimEnd('/')
-        return stripped.ifBlank { manifestUrl.substringBefore("/manifest.json").trimEnd('/') }
+        val stored = if (baseUrlStored.isNotBlank()) {
+            baseUrlStored.trimEnd('/')
+        } else {
+            val stripped = manifestUrl.trimEnd('/')
+                .removeSuffix("/manifest.json")
+                .removeSuffix("manifest.json")
+                .trimEnd('/')
+            stripped.ifBlank { manifestUrl.substringBefore("/manifest.json").trimEnd('/') }
+        }
+        // Config queries (e.g. `?debridoptions=...`) belong to the manifest fetch only; the
+        // stream/catalog/meta/subtitles endpoints always use the clean root so the query can
+        // never land mid-path or collide between two configs of the same addon.
+        return stored.substringBefore('?').substringBefore('#').trimEnd('/')
     }
 
     override suspend fun supportsResource(name: String, type: String?): Boolean {

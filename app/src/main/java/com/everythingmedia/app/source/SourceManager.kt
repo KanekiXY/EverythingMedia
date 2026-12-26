@@ -21,19 +21,29 @@ class SourceManager @Inject constructor() {
     val providers: StateFlow<List<SourceProvider>> = _providers.asStateFlow()
 
     fun setProviders(list: List<SourceProvider>) {
-        // Two providers must never share an instance id: partitions, caches, and stream UIDs
-        // all key on it. Duplicate configs of the same addon have distinct ids (base URLs).
-        val distinct = list.distinctBy { it.id.ifBlank { it.name } }
-        if (distinct.size != list.size) {
+        // Never silently drop a provider: two installed addons must both be queried even if
+        // their instance ids collide (StreamResolution.fetchAll disambiguates partitions at
+        // fetch time). Only exact duplicate *instances* (the same object listed twice) are
+        // removed, which never excludes a distinct addon.
+        val deduped = list.distinct()
+        if (deduped.size != list.size) {
             Timber.w(
-                "SourceManager dropped duplicate provider instance ids dropped=%s",
-                list.groupBy { it.id }.filterValues { it.size > 1 }.keys,
+                "SourceManager removed identical duplicate provider instances removed=%d",
+                list.size - deduped.size,
             )
         }
-        _providers.value = distinct.sortedBy { it.priority }
+        val collidingIds = deduped.groupBy { it.id.ifBlank { it.name } }.filterValues { it.size > 1 }
+        if (collidingIds.isNotEmpty()) {
+            Timber.w(
+                "SourceManager detected providers sharing an instance id; keeping all and " +
+                    "disambiguating partitions at fetch time ids=%s",
+                collidingIds.keys,
+            )
+        }
+        _providers.value = deduped.sortedBy { it.priority }
         Timber.d(
             "SourceManager providers set count=%d providers=%s",
-            distinct.size, distinct.joinToString(",") { "${it.name}(${it.id})${if (it.isAdult) "[adult]" else ""}" },
+            deduped.size, deduped.joinToString(",") { "${it.name}(${it.id})${if (it.isAdult) "[adult]" else ""}" },
         )
     }
 
@@ -158,7 +168,9 @@ class SourceManager @Inject constructor() {
                             provider.name, provider.id, type, id, resource,
                         )
                     }
-                    provider.id to matches
+                    // Keyed by provider instance (not id) so two instances sharing an id are
+                    // evaluated independently and one can never shadow the other.
+                    provider to matches
                 }
             }.awaitAll().toMap()
         }
@@ -166,7 +178,7 @@ class SourceManager @Inject constructor() {
         // is not queried (declared prefixes act as an allow-list; missing/null prefixes keep
         // matching everything). The provider that supplied the catalog row is always exempt.
         val strictlyMatched = candidates.filter { candidate ->
-            candidate.id == preferredProviderId || matched[candidate.id] == true
+            candidate.id == preferredProviderId || matched[candidate] == true
         }
         val finalCandidates = if (strictlyMatched.isEmpty()) {
             Timber.w(
@@ -188,7 +200,7 @@ class SourceManager @Inject constructor() {
         val ranked = SourceLookupPolicy.rankProviders(
             providers = finalCandidates,
             preferredProviderId = preferredProviderId,
-            idMatchedProviderIds = matched.filterValues { it }.keys,
+            idMatchedProviderIds = matched.filterValues { it }.keys.map { it.id }.toSet(),
         )
         Timber.d(
             "Lookup providers resource=%s type=%s mediaId=%s preferred=%s candidates=%d ordered=%s",

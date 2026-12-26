@@ -263,10 +263,11 @@ class DetailViewModel @Inject constructor(
                     sourceManager.getEnabled()
                 }
                 if (requestId != streamsRequestId) return@launch
-                // Cache key includes the full addon set so installing/removing an addon never
-                // serves a stale single-addon stream list.
+                // Cache key is an unambiguous provider-set signature (length-prefixed ids), so
+                // installing/removing/reconfiguring an addon never serves a stale single-addon
+                // stream list and no set of ids can collide with another.
                 val cacheKey = "$currentType|$currentId|$streamId|" +
-                    providers.map { it.id }.sorted().joinToString(",")
+                    StreamResolution.setSignature(providers.map { it.id })
                 streamCache[cacheKey]?.let { cached ->
                     if (requestId == streamsRequestId) {
                         _streams.value = cached
@@ -274,9 +275,6 @@ class DetailViewModel @Inject constructor(
                     }
                     return@launch
                 }
-                val rawTotal = java.util.concurrent.atomic.AtomicInteger()
-                val timeoutTotal = java.util.concurrent.atomic.AtomicInteger()
-                val errorTotal = java.util.concurrent.atomic.AtomicInteger()
                 val outcome = StreamResolution.fetchAll(
                     providers = providers,
                     type = currentType,
@@ -285,9 +283,6 @@ class DetailViewModel @Inject constructor(
                     fetch = { provider, t, s -> sourceManager.getStreams(provider, t, s) },
                     isCurrentRequest = { requestId == streamsRequestId },
                     onAddonResult = { r ->
-                        rawTotal.addAndGet(r.raw)
-                        if (r.timedOut) timeoutTotal.incrementAndGet()
-                        if (r.error != null) errorTotal.incrementAndGet()
                         Timber.d(
                             "Detail stream addon done addon=%s id=%s raw=%d kept=%d timeout=%s error=%s",
                             r.addonName, r.addonId, r.raw, r.kept, r.timedOut, r.error,
@@ -311,7 +306,8 @@ class DetailViewModel @Inject constructor(
                 Timber.d(
                     "Detail streams done type=%s mediaId=%s addons=%d responded=%d empty=%d raw=%d dedup=%d timeouts=%d errors=%d",
                     currentType, streamId, diagnostics.providersQueried, diagnostics.responded,
-                    diagnostics.empty, rawTotal.get(), result.size, timeoutTotal.get(), errorTotal.get(),
+                    diagnostics.empty, diagnostics.rawTotal, result.size,
+                    diagnostics.timedOut, diagnostics.failed,
                 )
             } catch (e: CancellationException) {
                 throw e
