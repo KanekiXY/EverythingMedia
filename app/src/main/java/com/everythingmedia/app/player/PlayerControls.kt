@@ -17,10 +17,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -34,7 +32,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Download
@@ -113,7 +110,6 @@ fun PlayerTopBar(
     onBack: () -> Unit,
     onSubtitles: () -> Unit,
     onAudio: () -> Unit,
-    onAspect: () -> Unit,
     onSpeed: () -> Unit,
     onExternalPlayer: () -> Unit,
     onExternalDownload: () -> Unit,
@@ -125,7 +121,7 @@ fun PlayerTopBar(
             .fillMaxWidth()
             .background(TopScrim)
             .windowInsetsPadding(
-                WindowInsets.displayCutout.only(
+                playerSafeAreaInsets().only(
                     WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
                 ),
             ),
@@ -177,14 +173,6 @@ fun PlayerTopBar(
                     onClick = {
                         menuOpen = false
                         onAudio()
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text("Aspect Ratio") },
-                    leadingIcon = { Icon(Icons.Filled.AspectRatio, null) },
-                    onClick = {
-                        menuOpen = false
-                        onAspect()
                     },
                 )
                 DropdownMenuItem(
@@ -334,7 +322,6 @@ fun PlayerBottomControls(
     durationMs: Long,
     isPlaying: Boolean,
     isSeries: Boolean,
-    aspectMode: AspectMode,
     playbackSpeed: Float,
     orientationMode: OrientationMode,
     subtitlesActive: Boolean,
@@ -342,7 +329,6 @@ fun PlayerBottomControls(
     onTogglePlay: () -> Unit,
     onSubtitles: () -> Unit,
     onAudio: () -> Unit,
-    onAspect: () -> Unit,
     onExternalPlayer: () -> Unit,
     onExternalDownload: () -> Unit,
     onSpeed: () -> Unit,
@@ -355,7 +341,7 @@ fun PlayerBottomControls(
             .fillMaxWidth()
             .background(BottomScrim)
             .windowInsetsPadding(
-                WindowInsets.displayCutout.only(
+                playerSafeAreaInsets().only(
                     WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal,
                 ),
             )
@@ -425,14 +411,6 @@ fun PlayerBottomControls(
                     contentDescription = description,
                     stateDescription = if (locked) "Locked" else "Unlocked",
                     onClick = onToggleOrientationLock,
-                )
-            }
-            item {
-                DeckIcon(
-                    icon = Icons.Filled.AspectRatio,
-                    label = "Aspect",
-                    active = aspectMode != AspectMode.FIT,
-                    onClick = onAspect,
                 )
             }
             item {

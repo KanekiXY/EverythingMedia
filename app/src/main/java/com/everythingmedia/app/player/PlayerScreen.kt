@@ -3,7 +3,6 @@ package com.everythingmedia.app.player
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
@@ -13,7 +12,6 @@ import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -23,11 +21,9 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.HighQuality
@@ -64,9 +60,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
@@ -75,7 +68,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -93,31 +85,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
-
-/** Aspect handling modes cycled from the deck. Fit/Fill/Stretch map to Media3 resize modes. */
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-enum class AspectMode(val label: String) {
-    FIT("Fit"),
-    FILL_CROP("Fill (Crop)"),
-    STRETCH("Stretch"),
-    RATIO_16_9("16:9"),
-    RATIO_4_3("4:3");
-
-    fun next(): AspectMode = entries[(ordinal + 1) % entries.size]
-
-    fun resizeMode(): Int = when (this) {
-        FIT, RATIO_16_9, RATIO_4_3 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-        FILL_CROP -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-        STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-    }
-
-    /** Fixed container ratio for the override modes; null means fill the screen. */
-    fun containerRatio(): Float? = when (this) {
-        RATIO_16_9 -> 16f / 9f
-        RATIO_4_3 -> 4f / 3f
-        else -> null
-    }
-}
 
 /** Compact translucent HUD pill shown during vertical gestures, scrubbing and quick actions. */
 sealed class PlayerHud {
@@ -193,12 +160,10 @@ fun PlayerScreen(
     // HUD overlay) so 4 Hz ticker updates / drag gestures never recompose the whole player.
     val positionState = remember(payload.url) { mutableLongStateOf(0L) }
     var durationMs by remember(payload.url) { mutableLongStateOf(C.TIME_UNSET) }
-    var videoSize by remember(payload.url) { mutableStateOf<VideoSize?>(null) }
     var audioTracks by remember(payload.url) { mutableStateOf<List<AudioTrackInfo>>(emptyList()) }
     var textTracks by remember(payload.url) { mutableStateOf<List<TextTrackInfo>>(emptyList()) }
 
     // Presentation preferences survive in-player episode/quality handoffs.
-    var aspectMode by remember { mutableStateOf(AspectMode.FIT) }
     var playbackSpeed by remember { mutableStateOf(1f) }
     var subtitleDelayMs by remember(payload.url) { mutableLongStateOf(0L) }
     var activeSubtitleUrl by remember(payload.url) { mutableStateOf<String?>(null) }
@@ -462,7 +427,7 @@ fun PlayerScreen(
     }
 
     // ---------------------------------------------------------------------------------------
-    // Player listener: state, duration, video size (with pixel aspect ratio), tracks, errors
+    // Player listener: state, duration, tracks, errors
     // ---------------------------------------------------------------------------------------
     DisposableEffect(exoPlayer, payload.url) {
         val listener = object : Player.Listener {
@@ -487,15 +452,6 @@ fun PlayerScreen(
                 }
             }
 
-            /**
-             * Media3's AspectRatioFrameLayout already multiplies width by pixelWidthHeightRatio
-             * for FIT/ZOOM, so anamorphic encodes are never squished. We keep the raw size so
-             * the UI can react to rotation / dimension changes if needed.
-             */
-            override fun onVideoSizeChanged(size: VideoSize) {
-                videoSize = size
-            }
-
             override fun onTracksChanged(tracks: Tracks) {
                 val audio = readAudioTracks(tracks)
                 val text = readTextTracks(tracks)
@@ -514,8 +470,6 @@ fun PlayerScreen(
         positionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
         val currentDuration = exoPlayer.duration
         if (currentDuration != C.TIME_UNSET && currentDuration > 0L) durationMs = currentDuration
-        val currentSize = exoPlayer.videoSize
-        if (currentSize.width > 0 && currentSize.height > 0) videoSize = currentSize
         val initialAudio = readAudioTracks(exoPlayer.currentTracks)
         val initialText = readTextTracks(exoPlayer.currentTracks)
         audioTracks = initialAudio
@@ -563,49 +517,10 @@ fun PlayerScreen(
     }
 
     // ---------------------------------------------------------------------------------------
-    // Edge-to-edge fullscreen: hidden system bars, transient swipe reveal, short-edge cutouts
+    // Edge-to-edge immersive fullscreen, applied on entry and re-applied on resume/focus.
+    // Everything (bars, cutout mode, brightness, orientation) is restored on exit.
     // ---------------------------------------------------------------------------------------
-    DisposableEffect(activity) {
-        val window = activity?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
-        controller?.apply {
-            systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsetsCompat.Type.systemBars())
-        }
-        val originalCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window?.attributes?.layoutInDisplayCutoutMode
-        } else {
-            null
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window?.let {
-                it.attributes = it.attributes.apply {
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-            }
-        }
-        onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                window?.let {
-                    it.attributes = it.attributes.apply {
-                        layoutInDisplayCutoutMode = originalCutoutMode
-                            ?: WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
-                    }
-                }
-            }
-            window?.let {
-                it.attributes = it.attributes.apply {
-                    // Release the temporary window brightness override applied by gestures.
-                    screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                }
-            }
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-    }
+    PlayerFullscreenEffect(activity)
 
     // ---------------------------------------------------------------------------------------
     // Persistent orientation lock, applied on entry, on every change and from the deck toggle
@@ -655,13 +570,6 @@ fun PlayerScreen(
         }
         exoPlayer.seekTo(target)
         positionState.longValue = target
-    }
-
-    fun cycleAspect() {
-        bumpInteraction()
-        aspectMode = aspectMode.next()
-        hudState.value = PlayerHud.Label("Aspect · ${aspectMode.label}", Icons.Filled.AspectRatio)
-        showHudTemporarily(900)
     }
 
     fun setSpeed(speed: Float) {
@@ -932,11 +840,9 @@ fun PlayerScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 1) Video surface. FIT by default; ZOOM/FILL on cycle; fixed-ratio letterbox containers
-        //    for the 16:9 / 4:3 overrides (pixelWidthHeightRatio is applied inside PlayerView).
-        val playerViewModifier = aspectMode.containerRatio()?.let { ratio ->
-            Modifier.align(Alignment.Center).aspectRatio(ratio)
-        } ?: Modifier.fillMaxSize()
+        // 1) Video surface: always fills the fullscreen window edge-to-edge. RESIZE_MODE_FIT
+        //    preserves each video's natural aspect ratio (including pixelWidthHeightRatio) and
+        //    letterboxes instead of ever cropping or stretching, on every screen size/orientation.
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -954,13 +860,14 @@ fun PlayerScreen(
                 // Guard assignments: AndroidView.update runs on every recomposition, and
                 // reassigning the same player/resize mode forces PlayerView to rebind.
                 if (view.player !== exoPlayer) view.player = exoPlayer
-                val resizeMode = aspectMode.resizeMode()
-                if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
+                if (view.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+                    view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }
             },
             onRelease = { view ->
                 view.player = null
             },
-            modifier = playerViewModifier,
+            modifier = Modifier.fillMaxSize(),
         )
 
         // 2) Gesture layer: taps (toggle deck), double-taps (seek), horizontal scrubs and
@@ -1148,7 +1055,6 @@ fun PlayerScreen(
                         bumpInteraction()
                         showAudioTracks = true
                     },
-                    onAspect = ::cycleAspect,
                     onSpeed = {
                         bumpInteraction()
                         showSpeed = true
@@ -1169,7 +1075,6 @@ fun PlayerScreen(
                     durationMs = durationMs,
                     isPlaying = isPlaying,
                     isSeries = isSeries,
-                    aspectMode = aspectMode,
                     playbackSpeed = playbackSpeed,
                     orientationMode = savedOrientation,
                     subtitlesActive = subtitlesActive,
@@ -1187,7 +1092,6 @@ fun PlayerScreen(
                         bumpInteraction()
                         showAudioTracks = true
                     },
-                    onAspect = ::cycleAspect,
                     onExternalPlayer = ::launchExternalPlayer,
                     onExternalDownload = ::launchExternalDownload,
                     onSpeed = {
@@ -1291,12 +1195,6 @@ fun PlayerScreen(
             onDismiss = { closeEpisodesDrawer() },
         )
     }
-}
-
-private fun OrientationMode.toActivityOrientation(): Int = when (this) {
-    OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-    OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-    OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 }
 
 private fun readAudioTracks(tracks: Tracks): List<AudioTrackInfo> {

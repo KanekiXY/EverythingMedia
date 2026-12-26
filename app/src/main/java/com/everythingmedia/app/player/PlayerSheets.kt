@@ -24,11 +24,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -345,7 +343,7 @@ fun EpisodesDrawer(
                         Modifier
                             .fillMaxSize()
                             .windowInsetsPadding(
-                                WindowInsets.displayCutout.only(
+                                playerSafeAreaInsets().only(
                                     WindowInsetsSides.End + WindowInsetsSides.Top + WindowInsetsSides.Bottom,
                                 ),
                             )

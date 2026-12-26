@@ -18,11 +18,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -196,6 +198,7 @@ fun AppNavHost(
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route?.substringBefore('?')
     val showBottomBar = currentRoute in listOf("home", "search", "library", "downloads", "addons")
+    val isPlayerRoute = currentRoute == "player"
 
     LaunchedEffect(deepLink) {
         val target = deepLink ?: return@LaunchedEffect
@@ -207,9 +210,21 @@ fun AppNavHost(
     }
 
     Scaffold(
-        bottomBar = { if (showBottomBar) MainBottomBar(navController) }
+        modifier = Modifier.fillMaxSize(),
+        bottomBar = { if (showBottomBar) MainBottomBar(navController) },
+        // The player owns the entire window edge-to-edge; never inset or shrink it with the
+        // app scaffold's system-bar padding.
+        contentWindowInsets = if (isPlayerRoute) {
+            WindowInsets(0, 0, 0, 0)
+        } else {
+            ScaffoldDefaults.contentWindowInsets
+        },
     ) { padding ->
-        NavHost(navController = navController, startDestination = "home", modifier = Modifier.padding(padding)) {
+        NavHost(
+            navController = navController,
+            startDestination = "home",
+            modifier = if (isPlayerRoute) Modifier.fillMaxSize() else Modifier.padding(padding),
+        ) {
             composable("home") { HomeScreen(navController) }
             composable(
                 "search?q={q}",
