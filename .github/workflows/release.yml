@@ -87,10 +87,15 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
+          title="EverythingMedia V${TAG#v}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" app-release.apk --clobber
+            if [ -s release-notes.md ]; then
+              gh release edit "${TAG}" --title "${title}" --draft=false --notes-file release-notes.md
+            else
+              gh release edit "${TAG}" --title "${title}" --draft=false
+            fi
           else
-            title="EverythingMedia V${TAG#v}"
             if [ -s release-notes.md ]; then
               gh release create "${TAG}" app-release.apk --title "${title}" --notes-file release-notes.md
             else
