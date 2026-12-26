@@ -87,6 +87,9 @@ data class DownloadEntity(
     val etaSeconds: Long = 0,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
+    val mediaType: String? = null,
+    /** Pipe-delimited media genres captured at enqueue time for playback defaults. */
+    val genres: String = "",
 )
 
 @Entity(

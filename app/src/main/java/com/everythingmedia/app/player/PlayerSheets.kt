@@ -98,7 +98,6 @@ import com.everythingmedia.app.ui.theme.SurfaceElevated
 import com.everythingmedia.app.ui.theme.TextPrimary
 import com.everythingmedia.app.ui.theme.TextSecondary
 import com.everythingmedia.app.util.ReleaseDateFormatter
-import java.util.Locale
 import kotlin.math.roundToInt
 
 // -----------------------------------------------------------------------------------------------
@@ -170,15 +169,22 @@ fun AudioTracksSheet(
     }
 }
 
-private fun AudioTrackInfo.displayName(): String =
-    label?.takeIf { it.isNotBlank() }
-        ?: language?.takeIf { it.isNotBlank() }?.let { Locale(it).displayLanguage }
+private fun AudioTrackInfo.displayName(): String {
+    val lang = TrackSelectionDefaults.languageDisplayName(
+        TrackSelectionDefaults.resolveLanguage(language, label) ?: language,
+    )
+    return label?.takeIf { it.isNotBlank() }
+        ?: lang
         ?: "Track ${trackIndex + 1}"
+}
 
 private fun AudioTrackInfo.detail(): String? {
-    val lang = language?.takeIf { it.isNotBlank() }?.let { Locale(it).displayLanguage }
+    val lang = TrackSelectionDefaults.languageDisplayName(
+        TrackSelectionDefaults.resolveLanguage(language, label) ?: language,
+    )
+    val labelText = label?.trim().orEmpty()
     return buildList {
-        if (lang != null && lang != label) add(lang)
+        if (lang != null && !labelText.contains(lang, ignoreCase = true)) add(lang)
         if (channels > 0) add("$channels ch")
     }.takeIf { it.isNotEmpty() }?.joinToString(" \u00b7 ")
 }

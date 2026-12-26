@@ -8,12 +8,16 @@ import io.ktor.client.call.*
 import io.ktor.client.request.*
 import io.ktor.http.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import timber.log.Timber
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.Locale
 import javax.inject.Inject
 
 class StremioSourceProvider(
@@ -230,27 +234,32 @@ class StremioSourceProvider(
             }
             return emptyList()
         }
-        val results = mutableListOf<MediaItem>()
-        var matchedSearchCatalog = false
-        for (catalog in catalogs) {
-            if (!catalogMatchesType(catalog.type, type)) continue
-            if (catalog.extra.none { it.name.equals("search", ignoreCase = true) }) continue
-            matchedSearchCatalog = true
-            val extras = mapOf("search" to query)
-            try {
-                results += getCatalogItems(catalog, extras)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (BuildConfig.DEBUG) {
-                    Timber.d(e, "Search addon=%s catalog=%s url=%s failed", id, catalog.id, buildCatalogUrl(catalog, extras))
-                }
-            }
+        val searchable = catalogs.filter { catalog ->
+            catalogMatchesType(catalog.type, type) &&
+                catalog.extra.any { it.name.equals("search", ignoreCase = true) }
         }
-        if (BuildConfig.DEBUG && !matchedSearchCatalog) {
+        if (BuildConfig.DEBUG && searchable.isEmpty()) {
             Timber.d("Search addon=%s no catalog with search extra for type=%s", id, type)
         }
-        return results
+        if (searchable.isEmpty()) return emptyList()
+        // Search every matching catalog concurrently instead of waiting for each request in turn.
+        return coroutineScope {
+            searchable.map { catalog ->
+                async {
+                    val extras = mapOf("search" to query)
+                    try {
+                        getCatalogItems(catalog, extras)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (BuildConfig.DEBUG) {
+                            Timber.d(e, "Search addon=%s catalog=%s url=%s failed", id, catalog.id, buildCatalogUrl(catalog, extras))
+                        }
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten()
+        }
     }
 
     private fun catalogMatchesType(catalogType: String, requestedType: String?): Boolean {
@@ -375,16 +384,15 @@ class StremioSourceProvider(
         if (text.startsWith("\uFEFF")) text.substring(1) else text
 
     private fun parseYear(vararg candidates: String?): Int? {
-        val regex = Regex("(?:19|20)\\d{2}")
         candidates.forEach { raw ->
-            val match = raw?.let { regex.find(it) } ?: return@forEach
+            val match = raw?.let { YEAR_REGEX.find(it) } ?: return@forEach
             return match.value.toIntOrNull()
         }
         return null
     }
 
     private fun parseSeasonEpisode(videoId: String): Pair<Int, Int>? {
-        val match = Regex(":(\\d+):(\\d+)$").find(videoId) ?: return null
+        val match = SEASON_EPISODE_REGEX.find(videoId) ?: return null
         val season = match.groupValues[1].toIntOrNull() ?: return null
         val episode = match.groupValues[2].toIntOrNull() ?: return null
         return season to episode
@@ -392,83 +400,65 @@ class StremioSourceProvider(
 
     private fun containsToken(text: String, tokens: List<String>): Boolean {
         return tokens.any { token ->
-            Regex("(?i)(?<![a-z0-9])${Regex.escape(token)}(?![a-z0-9])").containsMatchIn(text)
+            TOKEN_REGEXES[token]?.containsMatchIn(text) == true
         }
     }
 
     private fun extractQuality(text: String): String? {
         return when {
-            containsToken(text, listOf("2160p", "4k", "uhd")) -> "4K"
-            containsToken(text, listOf("1080p", "fhd")) -> "1080p"
-            containsToken(text, listOf("720p", "hd")) -> "720p"
-            containsToken(text, listOf("480p")) -> "480p"
-            containsToken(text, listOf("360p", "sd")) -> "360p"
+            containsToken(text, QUALITY_4K) -> "4K"
+            containsToken(text, QUALITY_1080P) -> "1080p"
+            containsToken(text, QUALITY_720P) -> "720p"
+            containsToken(text, QUALITY_480P) -> "480p"
+            containsToken(text, QUALITY_360P) -> "360p"
             else -> null
         }
     }
 
     private fun extractCodec(text: String): String? {
         return when {
-            containsToken(text, listOf("hevc", "x265", "h265")) -> "HEVC"
-            containsToken(text, listOf("av1")) -> "AV1"
-            containsToken(text, listOf("x264", "h264", "avc")) -> "x264"
+            containsToken(text, CODEC_HEVC) -> "HEVC"
+            containsToken(text, CODEC_AV1) -> "AV1"
+            containsToken(text, CODEC_H264) -> "x264"
             else -> null
         }
     }
 
     private fun extractAudio(text: String): String? {
         return when {
-            containsToken(text, listOf("atmos")) -> "Atmos"
-            containsToken(text, listOf("truehd")) -> "TrueHD"
-            containsToken(text, listOf("dts")) -> "DTS"
-            containsToken(text, listOf("dd5.1", "ddp5.1", "ac3", "5.1")) -> "5.1"
-            containsToken(text, listOf("aac")) -> "AAC"
+            containsToken(text, AUDIO_ATMOS) -> "Atmos"
+            containsToken(text, AUDIO_TRUEHD) -> "TrueHD"
+            containsToken(text, AUDIO_DTS) -> "DTS"
+            containsToken(text, AUDIO_51) -> "5.1"
+            containsToken(text, AUDIO_AAC) -> "AAC"
             else -> null
         }
     }
 
     private fun extractSource(text: String): String? {
         return when {
-            containsToken(text, listOf("remux")) -> "REMUX"
-            containsToken(text, listOf("bluray", "blu-ray", "bdrip", "brrip")) -> "BluRay"
-            containsToken(text, listOf("web-dl", "webdl")) -> "WEB-DL"
-            containsToken(text, listOf("webrip")) -> "WEBRip"
-            containsToken(text, listOf("hdtv")) -> "HDTV"
-            containsToken(text, listOf("dvdrip")) -> "DVDRip"
+            containsToken(text, SOURCE_REMUX) -> "REMUX"
+            containsToken(text, SOURCE_BLURAY) -> "BluRay"
+            containsToken(text, SOURCE_WEB_DL) -> "WEB-DL"
+            containsToken(text, SOURCE_WEBRIP) -> "WEBRip"
+            containsToken(text, SOURCE_HDTV) -> "HDTV"
+            containsToken(text, SOURCE_DVDRIP) -> "DVDRip"
             else -> null
         }
     }
 
     private fun extractLanguage(text: String): String? {
-        val lower = text.lowercase()
-        val mapping = listOf(
-            listOf("vostfr") to "fr-sub",
-            listOf("multi") to "multi",
-            listOf("italian", "ita") to "it",
-            listOf("english", "eng") to "en",
-            listOf("spanish", "spa", "castellano") to "es",
-            listOf("french", "fra") to "fr",
-            listOf("german", "ger", "deu", "deutsch") to "de",
-            listOf("portuguese", "por") to "pt",
-            listOf("russian", "rus") to "ru",
-            listOf("japanese", "jpn") to "ja",
-            listOf("korean", "kor") to "ko",
-            listOf("arabic", "ara") to "ar",
-        )
-        for ((tokens, code) in mapping) {
-            if (tokens.any { token ->
-                    Regex("(?<![a-z])${Regex.escape(token)}(?![a-z])").containsMatchIn(lower)
-                }
-            ) return code
+        val lower = text.lowercase(Locale.ROOT)
+        for (pattern in LANGUAGE_PATTERNS) {
+            if (pattern.regexes.any { it.containsMatchIn(lower) }) return pattern.code
         }
         return null
     }
 
     private fun extractSize(text: String): Long? {
-        val regex = Regex("(\\d+(?:[.,]\\d+)?)\\s*(TB|TIB|GB|GIB|MB|MIB|KB|KIB)", RegexOption.IGNORE_CASE)
-        val m = regex.find(text) ?: return null
+        val m = SIZE_REGEX.find(text) ?: return null
         val value = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
-        val unit = m.groupValues[2].uppercase()
+        val unit = m.groupValues[2].uppercase(Locale.ROOT)
         val multiplier = when (unit) {
             "TB", "TIB" -> 1024.0 * 1024 * 1024 * 1024
             "GB", "GIB" -> 1024.0 * 1024 * 1024
@@ -480,12 +470,7 @@ class StremioSourceProvider(
     }
 
     private fun extractSeeders(text: String): Int? {
-        val patterns = listOf(
-            Regex("[👤👥🌱]\\s*(\\d+)"),
-            Regex("(\\d+)\\s*(?:seeders?|seeds?|seed)\\b", RegexOption.IGNORE_CASE),
-            Regex("\\bS:(\\d+)", RegexOption.IGNORE_CASE),
-        )
-        patterns.forEach { regex ->
+        SEEDER_REGEXES.forEach { regex ->
             regex.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
         }
         return null
@@ -500,9 +485,76 @@ class StremioSourceProvider(
         else -> MediaType.OTHER
     }
 
+    private data class LanguagePattern(val code: String, val regexes: List<Regex>)
+
     companion object {
         private const val USER_AGENT = "EverythingMedia/1.0 (Android)"
         private val ADULT_TYPE_ALIASES = setOf("adult", "xxx", "nsfw", "porn")
+
+        private val YEAR_REGEX = Regex("(?:19|20)\\d{2}")
+        private val SEASON_EPISODE_REGEX = Regex(":(\\d+):(\\d+)$")
+        private val SIZE_REGEX = Regex(
+            "(\\d+(?:[.,]\\d+)?)\\s*(TB|TIB|GB|GIB|MB|MIB|KB|KIB)",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SEEDER_REGEXES = listOf(
+            Regex("[👤👥🌱]\\s*(\\d+)"),
+            Regex("(\\d+)\\s*(?:seeders?|seeds?|seed)\\b", RegexOption.IGNORE_CASE),
+            Regex("\\bS:(\\d+)", RegexOption.IGNORE_CASE),
+        )
+
+        private val QUALITY_4K = listOf("2160p", "4k", "uhd")
+        private val QUALITY_1080P = listOf("1080p", "fhd")
+        private val QUALITY_720P = listOf("720p", "hd")
+        private val QUALITY_480P = listOf("480p")
+        private val QUALITY_360P = listOf("360p", "sd")
+        private val CODEC_HEVC = listOf("hevc", "x265", "h265")
+        private val CODEC_AV1 = listOf("av1")
+        private val CODEC_H264 = listOf("x264", "h264", "avc")
+        private val AUDIO_ATMOS = listOf("atmos")
+        private val AUDIO_TRUEHD = listOf("truehd")
+        private val AUDIO_DTS = listOf("dts")
+        private val AUDIO_51 = listOf("dd5.1", "ddp5.1", "ac3", "5.1")
+        private val AUDIO_AAC = listOf("aac")
+        private val SOURCE_REMUX = listOf("remux")
+        private val SOURCE_BLURAY = listOf("bluray", "blu-ray", "bdrip", "brrip")
+        private val SOURCE_WEB_DL = listOf("web-dl", "webdl")
+        private val SOURCE_WEBRIP = listOf("webrip")
+        private val SOURCE_HDTV = listOf("hdtv")
+        private val SOURCE_DVDRIP = listOf("dvdrip")
+
+        /** Precompiled token matchers shared by every stream parsed by this addon. */
+        private val TOKEN_REGEXES: Map<String, Regex> = buildMap {
+            val tokens = QUALITY_4K + QUALITY_1080P + QUALITY_720P + QUALITY_480P + QUALITY_360P +
+                CODEC_HEVC + CODEC_AV1 + CODEC_H264 +
+                AUDIO_ATMOS + AUDIO_TRUEHD + AUDIO_DTS + AUDIO_51 + AUDIO_AAC +
+                SOURCE_REMUX + SOURCE_BLURAY + SOURCE_WEB_DL + SOURCE_WEBRIP + SOURCE_HDTV + SOURCE_DVDRIP
+            tokens.distinct().forEach { token ->
+                put(token, Regex("(?i)(?<![a-z0-9])${Regex.escape(token)}(?![a-z0-9])"))
+            }
+        }
+
+        private val LANGUAGE_PATTERNS: List<LanguagePattern> = listOf(
+            "fr-sub" to listOf("vostfr"),
+            "multi" to listOf("multi"),
+            "it" to listOf("italian", "ita"),
+            "en" to listOf("english", "eng"),
+            "es" to listOf("spanish", "spa", "castellano"),
+            "fr" to listOf("french", "fra"),
+            "de" to listOf("german", "ger", "deu", "deutsch"),
+            "pt" to listOf("portuguese", "por"),
+            "ru" to listOf("russian", "rus"),
+            "ja" to listOf("japanese", "jpn"),
+            "ko" to listOf("korean", "kor"),
+            "ar" to listOf("arabic", "ara"),
+        ).map { (code, tokens) ->
+            LanguagePattern(
+                code = code,
+                regexes = tokens.map { token ->
+                    Regex("(?<![a-z])${Regex.escape(token)}(?![a-z])")
+                },
+            )
+        }
 
         fun fromAddon(addon: com.everythingmedia.app.data.local.db.AddonEntity, client: HttpClient, json: Json): StremioSourceProvider =
             StremioSourceProvider(

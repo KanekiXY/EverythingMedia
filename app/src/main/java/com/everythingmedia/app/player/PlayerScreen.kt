@@ -42,6 +42,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -76,6 +78,8 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -91,6 +95,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /** Aspect handling modes cycled from the deck. Fit/Fill/Stretch map to Media3 resize modes. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 enum class AspectMode(val label: String) {
     FIT("Fit"),
     FILL_CROP("Fill (Crop)"),
@@ -131,6 +136,8 @@ data class AudioTrackInfo(
     val channels: Int,
     val selected: Boolean,
     val supported: Boolean,
+    val selectionFlags: Int = 0,
+    val roleFlags: Int = 0,
 )
 
 /** One text track (embedded, addon or sideloaded subtitle) from the current media. */
@@ -141,6 +148,8 @@ data class TextTrackInfo(
     val language: String?,
     val selected: Boolean,
     val supported: Boolean,
+    val selectionFlags: Int = 0,
+    val roleFlags: Int = 0,
 )
 
 private enum class DragMode { NONE, BRIGHTNESS, VOLUME, SEEK }
@@ -153,6 +162,7 @@ private class GestureTracker {
     var hudHideJob: Job? = null
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun PlayerScreen(
     payload: PlayerPayload,
@@ -179,7 +189,9 @@ fun PlayerScreen(
     }
     var isPlaying by remember(payload.url) { mutableStateOf(false) }
     var playbackError by remember(payload.url) { mutableStateOf<String?>(null) }
-    var positionMs by remember(payload.url) { mutableLongStateOf(0L) }
+    // Position and HUD are read only inside dedicated child composables (seek bar section and
+    // HUD overlay) so 4 Hz ticker updates / drag gestures never recompose the whole player.
+    val positionState = remember(payload.url) { mutableLongStateOf(0L) }
     var durationMs by remember(payload.url) { mutableLongStateOf(C.TIME_UNSET) }
     var videoSize by remember(payload.url) { mutableStateOf<VideoSize?>(null) }
     var audioTracks by remember(payload.url) { mutableStateOf<List<AudioTrackInfo>>(emptyList()) }
@@ -192,13 +204,14 @@ fun PlayerScreen(
     var activeSubtitleUrl by remember(payload.url) { mutableStateOf<String?>(null) }
     var baseSubtitleUrl by remember(payload.url) { mutableStateOf<String?>(null) }
     var activeSubtitleLanguage by remember(payload.url) { mutableStateOf<String?>(null) }
+    var activeSubtitleLabel by remember(payload.url) { mutableStateOf<String?>(null) }
 
     var showControls by remember { mutableStateOf(true) }
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudioTracks by remember { mutableStateOf(false) }
     var showSpeed by remember { mutableStateOf(false) }
     var showEpisodes by remember { mutableStateOf(false) }
-    var hud by remember { mutableStateOf<PlayerHud?>(null) }
+    val hudState: MutableState<PlayerHud?> = remember { mutableStateOf(null) }
     var interactionTick by remember { mutableLongStateOf(0L) }
 
     // Episodes drawer + in-player quality picker state.
@@ -210,7 +223,8 @@ fun PlayerScreen(
     var qualityState by remember { mutableStateOf<QualityPickerState>(QualityPickerState.Idle) }
     var qualityRequestTick by remember { mutableIntStateOf(0) }
 
-    val playerKey = payload.playbackKey()
+    // Building the playback key walks headers/subtitles, so keep it stable across recompositions.
+    val playerKey = remember(payload) { payload.playbackKey() }
     val retainedPlayer = remember(playerKey) {
         viewModel.retainOrCreatePlayer(playerKey) {
             val headers = HashMap(payload.headers)
@@ -223,19 +237,46 @@ fun PlayerScreen(
             val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
             val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
+            // Tuned load control: start sooner (1.5 s buffer) while retaining a deep 50 s buffer
+            // for seeking/rebuffering; time is prioritized over byte size caps for variable
+            // bitrate HLS/DASH streams.
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ 15_000,
+                    /* maxBufferMs = */ 50_000,
+                    /* bufferForPlaybackMs = */ 1_500,
+                    /* bufferForPlaybackAfterRebufferMs = */ 3_000,
+                )
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build()
+            val renderersFactory = DefaultRenderersFactory(context)
+                .setEnableDecoderFallback(true)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+
             val initialSubtitles = payload.subtitles.mapNotNull { sub ->
                 buildSubtitleConfig(
                     context = context,
                     url = sub.url,
                     language = sub.lang,
+                    label = sub.label ?: TrackSelectionDefaults.languageDisplayName(sub.lang),
                     mimeType = sub.mimeType,
                     select = false,
                 )
             }
             ExoPlayer.Builder(context)
                 .setMediaSourceFactory(mediaSourceFactory)
+                .setLoadControl(loadControl)
+                .setRenderersFactory(renderersFactory)
+                .setHandleAudioBecomingNoisy(true)
                 .build()
                 .apply {
+                    // Seed language preferences before the first track selection so the initial
+                    // audio/subtitle pick is close to the target before fine-grained overrides.
+                    val prefs = TrackSelectionDefaults.preferencesFor(payload.mediaType, payload.genres)
+                    trackSelectionParameters = trackSelectionParameters.buildUpon()
+                        .setPreferredAudioLanguages(*prefs.audioLanguages.toTypedArray())
+                        .setPreferredTextLanguages(*prefs.textLanguages.toTypedArray())
+                        .build()
                     setMediaItem(buildMediaItem(payload.url, initialSubtitles))
                     val startAt = lastPosition
                     if (startAt > 0L) seekTo(startAt)
@@ -255,27 +296,122 @@ fun PlayerScreen(
         }
     }
 
-    fun loadSubtitleIntoPlayer(url: String, language: String?, rememberAsBase: Boolean) {
+    fun loadSubtitleIntoPlayer(
+        url: String,
+        language: String?,
+        label: String? = null,
+        rememberAsBase: Boolean,
+    ) {
         val config = buildSubtitleConfig(
             context = context,
             url = url,
             language = language,
+            label = label,
             select = true,
         ) ?: return
+        // Attaching/replacing a subtitle is an explicit user action: keep the automatic text
+        // default from switching back to an English candidate on the next onTracksChanged.
+        viewModel.markTextTrackManual(playerKey)
         val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
         exoPlayer.setMediaItem(buildMediaItem(payload.url, listOf(config)), position)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
         activeSubtitleUrl = url
         activeSubtitleLanguage = language
+        activeSubtitleLabel = label
         if (rememberAsBase) baseSubtitleUrl = url
+    }
+
+    /**
+     * Applies the centralized language defaults (English audio/subtitles; Japanese audio for
+     * anime) using explicit track overrides when a matching track exists and language
+     * preferences/fallback otherwise. Manual user overrides and already-applied defaults are
+     * skipped so the resulting onTracksChanged callback never loops.
+     */
+    fun applyAutomaticTracks(tracks: Tracks, audio: List<AudioTrackInfo>, text: List<TextTrackInfo>) {
+        val session = viewModel.trackSession(playerKey)
+        val plan = TrackSelectionDefaults.selectDefaultTracks(
+            mediaType = payload.mediaType,
+            genres = payload.genres,
+            audioTracks = audio.map { it.toCandidate() },
+            textTracks = text.map { it.toCandidate() },
+        )
+        if (!session.audioManual) {
+            val desired = plan.audioTrack
+            val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            if (desired != null) {
+                val group = groups.getOrNull(desired.groupIndex)
+                val alreadySelected = audio.any {
+                    it.audioGroupIndex == desired.groupIndex &&
+                        it.trackIndex == desired.trackIndex &&
+                        it.selected
+                }
+                if (group != null && !alreadySelected) {
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .setPreferredAudioLanguages(*plan.preferences.audioLanguages.toTypedArray())
+                        .setOverrideForType(
+                            TrackSelectionOverride(group.mediaTrackGroup, desired.trackIndex),
+                        )
+                        .build()
+                }
+                session.audioFallbackApplied = false
+            } else if (audio.isNotEmpty() && !session.audioFallbackApplied) {
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setPreferredAudioLanguages(*plan.preferences.audioLanguages.toTypedArray())
+                    .build()
+                session.audioFallbackApplied = true
+            }
+        }
+        if (!session.textManual) {
+            val desired = plan.textTrack
+            val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+            if (desired != null) {
+                val group = groups.getOrNull(desired.groupIndex)
+                val alreadySelected = text.any {
+                    it.textGroupIndex == desired.groupIndex &&
+                        it.trackIndex == desired.trackIndex &&
+                        it.selected
+                }
+                if (group != null && !alreadySelected) {
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .setPreferredTextLanguages(*plan.preferences.textLanguages.toTypedArray())
+                        .setOverrideForType(
+                            TrackSelectionOverride(group.mediaTrackGroup, desired.trackIndex),
+                        )
+                        .build()
+                }
+                session.textFallbackApplied = false
+            } else if (text.isNotEmpty() && !session.textFallbackApplied) {
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setPreferredTextLanguages(*plan.preferences.textLanguages.toTypedArray())
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, plan.textShouldBeDisabled)
+                    .build()
+                session.textFallbackApplied = true
+            }
+        }
     }
 
     fun showHudTemporarily(showMs: Long = 600L) {
         gestureTracker.hudHideJob?.cancel()
         gestureTracker.hudHideJob = scope.launch {
             delay(showMs)
-            hud = null
+            hudState.value = null
         }
     }
 
@@ -320,7 +456,7 @@ fun PlayerScreen(
             if (saved > 0L) {
                 exoPlayer.seekTo(saved)
                 lastPosition = saved
-                positionMs = saved
+                positionState.longValue = saved
             }
         }
     }
@@ -361,8 +497,11 @@ fun PlayerScreen(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                audioTracks = readAudioTracks(tracks)
-                textTracks = readTextTracks(tracks)
+                val audio = readAudioTracks(tracks)
+                val text = readTextTracks(tracks)
+                audioTracks = audio
+                textTracks = text
+                applyAutomaticTracks(tracks, audio, text)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -372,13 +511,16 @@ fun PlayerScreen(
         // Re-sync UI state when a retained player is attached after activity recreation.
         isPlaying = exoPlayer.isPlaying
         playbackError = exoPlayer.playerError?.localizedMessage
-        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        positionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
         val currentDuration = exoPlayer.duration
         if (currentDuration != C.TIME_UNSET && currentDuration > 0L) durationMs = currentDuration
         val currentSize = exoPlayer.videoSize
         if (currentSize.width > 0 && currentSize.height > 0) videoSize = currentSize
-        audioTracks = readAudioTracks(exoPlayer.currentTracks)
-        textTracks = readTextTracks(exoPlayer.currentTracks)
+        val initialAudio = readAudioTracks(exoPlayer.currentTracks)
+        val initialText = readTextTracks(exoPlayer.currentTracks)
+        audioTracks = initialAudio
+        textTracks = initialText
+        applyAutomaticTracks(exoPlayer.currentTracks, initialAudio, initialText)
         if (reusedPlayer) playbackSpeed = exoPlayer.playbackParameters.speed
         exoPlayer.addListener(listener)
         onDispose {
@@ -414,7 +556,7 @@ fun PlayerScreen(
     LaunchedEffect(exoPlayer, isPlaying) {
         while (true) {
             if (isPlaying) {
-                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                positionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
             }
             delay(250)
         }
@@ -432,19 +574,31 @@ fun PlayerScreen(
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             hide(WindowInsetsCompat.Type.systemBars())
         }
-        val originalCutoutMode = window?.attributes?.layoutInDisplayCutoutMode
-        window?.let {
-            it.attributes = it.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        val originalCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window?.attributes?.layoutInDisplayCutoutMode
+        } else {
+            null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window?.let {
+                it.attributes = it.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
         }
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window?.let {
+                    it.attributes = it.attributes.apply {
+                        layoutInDisplayCutoutMode = originalCutoutMode
+                            ?: WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                    }
+                }
+            }
             window?.let {
                 it.attributes = it.attributes.apply {
-                    layoutInDisplayCutoutMode = originalCutoutMode
-                        ?: WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
                     // Release the temporary window brightness override applied by gestures.
                     screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 }
@@ -500,13 +654,13 @@ fun PlayerScreen(
             else -> current + deltaMs
         }
         exoPlayer.seekTo(target)
-        positionMs = target
+        positionState.longValue = target
     }
 
     fun cycleAspect() {
         bumpInteraction()
         aspectMode = aspectMode.next()
-        hud = PlayerHud.Label("Aspect · ${aspectMode.label}", Icons.Filled.AspectRatio)
+        hudState.value = PlayerHud.Label("Aspect · ${aspectMode.label}", Icons.Filled.AspectRatio)
         showHudTemporarily(900)
     }
 
@@ -515,17 +669,19 @@ fun PlayerScreen(
         playbackSpeed = speed
         exoPlayer.setPlaybackSpeed(speed)
         showSpeed = false
-        hud = PlayerHud.Label("${speed}x speed", Icons.Filled.Speed)
+        hudState.value = PlayerHud.Label("${speed}x speed", Icons.Filled.Speed)
         showHudTemporarily(900)
     }
 
     fun selectAudioTrack(info: AudioTrackInfo) {
         bumpInteraction()
+        viewModel.markAudioTrackManual(playerKey)
         val groups = exoPlayer.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
         val group = groups.getOrNull(info.audioGroupIndex) ?: return
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .setOverrideForType(
                 TrackSelectionOverride(group.mediaTrackGroup, info.trackIndex),
             )
@@ -535,6 +691,7 @@ fun PlayerScreen(
 
     fun disableAudioTrack() {
         bumpInteraction()
+        viewModel.markAudioTrackManual(playerKey)
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
@@ -547,15 +704,18 @@ fun PlayerScreen(
         activeSubtitleUrl = null
         baseSubtitleUrl = null
         activeSubtitleLanguage = null
+        activeSubtitleLabel = null
     }
 
     fun selectTextTrack(info: TextTrackInfo) {
         bumpInteraction()
+        viewModel.markTextTrackManual(playerKey)
         val groups = exoPlayer.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
         val group = groups.getOrNull(info.textGroupIndex) ?: return
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setOverrideForType(
                 TrackSelectionOverride(group.mediaTrackGroup, info.trackIndex),
             )
@@ -566,6 +726,7 @@ fun PlayerScreen(
 
     fun disableTextTracks() {
         bumpInteraction()
+        viewModel.markTextTrackManual(playerKey)
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -579,21 +740,31 @@ fun PlayerScreen(
         val base = baseSubtitleUrl ?: return
         if (delayMs == 0L) {
             subtitleDelayMs = 0L
-            loadSubtitleIntoPlayer(base, activeSubtitleLanguage, rememberAsBase = true)
+            loadSubtitleIntoPlayer(
+                url = base,
+                language = activeSubtitleLanguage,
+                label = activeSubtitleLabel,
+                rememberAsBase = true,
+            )
             return
         }
         scope.launch {
             val shifted = viewModel.shiftSubtitleUrl(base, delayMs)
             if (shifted == null) {
                 subtitleDelayMs = 0L
-                hud = PlayerHud.Label(
+                hudState.value = PlayerHud.Label(
                     "Subtitle delay not supported for this format",
                     Icons.Filled.ClosedCaption,
                 )
                 showHudTemporarily(1_600)
             } else {
                 subtitleDelayMs = delayMs
-                loadSubtitleIntoPlayer(shifted, activeSubtitleLanguage, rememberAsBase = false)
+                loadSubtitleIntoPlayer(
+                    url = shifted,
+                    language = activeSubtitleLanguage,
+                    label = activeSubtitleLabel,
+                    rememberAsBase = false,
+                )
             }
         }
     }
@@ -652,7 +823,7 @@ fun PlayerScreen(
             OrientationMode.LANDSCAPE -> Icons.Filled.ScreenLockLandscape
             OrientationMode.PORTRAIT -> Icons.Filled.ScreenLockPortrait
         }
-        hud = PlayerHud.Label(
+        hudState.value = PlayerHud.Label(
             when (next) {
                 OrientationMode.AUTO -> "Orientation unlocked \u00b7 Auto rotate"
                 OrientationMode.LANDSCAPE -> "Orientation locked \u00b7 Landscape"
@@ -670,7 +841,7 @@ fun PlayerScreen(
         val sameEpisode = episode.id == payload.episodeId
         if (sameEpisode && newUrl == payload.url) {
             closeEpisodesDrawer()
-            hud = PlayerHud.Label("Already playing this source", Icons.Filled.HighQuality)
+            hudState.value = PlayerHud.Label("Already playing this source", Icons.Filled.HighQuality)
             showHudTemporarily(1_200)
             return
         }
@@ -685,7 +856,7 @@ fun PlayerScreen(
         playbackError = null
         onSwitchPayload(nextPayload, keepPosition)
         val episodeCode = episode.episode?.let { "E${it.toString().padStart(2, '0')}" }
-        hud = PlayerHud.Label(
+        hudState.value = PlayerHud.Label(
             listOfNotNull(option.label, episodeCode).joinToString(" \u00b7 "),
             Icons.Filled.HighQuality,
         )
@@ -780,8 +951,11 @@ fun PlayerScreen(
                 }
             },
             update = { view ->
-                view.player = exoPlayer
-                view.resizeMode = aspectMode.resizeMode()
+                // Guard assignments: AndroidView.update runs on every recomposition, and
+                // reassigning the same player/resize mode forces PlayerView to rebind.
+                if (view.player !== exoPlayer) view.player = exoPlayer
+                val resizeMode = aspectMode.resizeMode()
+                if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
             },
             onRelease = { view ->
                 view.player = null
@@ -851,7 +1025,7 @@ fun PlayerScreen(
                                     val target = (baseBrightness - totalDy / size.height)
                                         .coerceIn(0.05f, 1f)
                                     applyBrightness(target)
-                                    hud = PlayerHud.Brightness(target)
+                                    hudState.value = PlayerHud.Brightness(target)
                                 }
 
                                 DragMode.VOLUME -> {
@@ -860,7 +1034,7 @@ fun PlayerScreen(
                                         .roundToInt()
                                         .coerceIn(minVolume, maxVolume)
                                     applyVolumeIndex(target)
-                                    hud = PlayerHud.Volume(
+                                    hudState.value = PlayerHud.Volume(
                                         (target - minVolume).toFloat() / span,
                                     )
                                 }
@@ -871,13 +1045,13 @@ fun PlayerScreen(
                                         val target = (scrubBaseMs + totalDx / size.width * duration)
                                             .toLong()
                                             .coerceIn(0L, duration)
-                                        hud = PlayerHud.Seek(target, duration)
+                                        hudState.value = PlayerHud.Seek(target, duration)
                                         val now = SystemClock.elapsedRealtime()
                                         if (now - gestureTracker.lastSeekApply > 200L) {
                                             gestureTracker.lastSeekApply = now
                                             exoPlayer.seekTo(target)
                                         }
-                                        positionMs = target
+                                        positionState.longValue = target
                                     }
                                 }
                             }
@@ -905,8 +1079,8 @@ fun PlayerScreen(
                                         }
                                     }
                                     exoPlayer.seekTo(target)
-                                    positionMs = target
-                                    hud = PlayerHud.Label(
+                                    positionState.longValue = target
+                                    hudState.value = PlayerHud.Label(
                                         text = if (isLeft) "−10 s" else "+10 s",
                                         icon = if (isLeft) Icons.Filled.Replay10
                                         else Icons.Filled.Forward10,
@@ -991,7 +1165,7 @@ fun PlayerScreen(
                     modifier = Modifier.align(Alignment.Center),
                 )
                 PlayerBottomControls(
-                    positionMs = positionMs,
+                    positionMs = { positionState.longValue },
                     durationMs = durationMs,
                     isPlaying = isPlaying,
                     isSeries = isSeries,
@@ -1001,7 +1175,7 @@ fun PlayerScreen(
                     subtitlesActive = subtitlesActive,
                     onScrub = { target ->
                         exoPlayer.seekTo(target)
-                        positionMs = target
+                        positionState.longValue = target
                         bumpInteraction()
                     },
                     onTogglePlay = ::togglePlay,
@@ -1034,7 +1208,7 @@ fun PlayerScreen(
 
         // 5) Gesture feedback HUD.
         PlayerHudOverlay(
-            hud = hud,
+            hudState = hudState,
             modifier = Modifier
                 .align(Alignment.Center)
                 .padding(top = 96.dp),
@@ -1051,9 +1225,14 @@ fun PlayerScreen(
                 delayMs = subtitleDelayMs,
                 delayEnabled = activeSubtitleUrl != null,
                 onDismiss = { showSubtitles = false },
-                onAttach = { subtitleUrl, language ->
+                onAttach = { subtitleUrl, language, label ->
                     subtitleDelayMs = 0L
-                    loadSubtitleIntoPlayer(subtitleUrl, language, rememberAsBase = true)
+                    loadSubtitleIntoPlayer(
+                        url = subtitleUrl,
+                        language = language,
+                        label = label,
+                        rememberAsBase = true,
+                    )
                     showSubtitles = false
                 },
                 onSelectTextTrack = ::selectTextTrack,
@@ -1133,6 +1312,8 @@ private fun readAudioTracks(tracks: Tracks): List<AudioTrackInfo> {
                 channels = format.channelCount,
                 selected = group.isTrackSelected(trackIndex),
                 supported = group.isTrackSupported(trackIndex),
+                selectionFlags = format.selectionFlags,
+                roleFlags = format.roleFlags,
             )
         }
     }.flatten()
@@ -1150,10 +1331,35 @@ private fun readTextTracks(tracks: Tracks): List<TextTrackInfo> {
                 language = format.language?.takeIf { it.isNotBlank() },
                 selected = group.isTrackSelected(trackIndex),
                 supported = group.isTrackSupported(trackIndex),
+                selectionFlags = format.selectionFlags,
+                roleFlags = format.roleFlags,
             )
         }
     }.flatten()
 }
+
+private fun AudioTrackInfo.toCandidate(): TrackCandidate = TrackCandidate(
+    groupIndex = audioGroupIndex,
+    trackIndex = trackIndex,
+    label = label,
+    language = language,
+    channels = channels,
+    selectionFlags = selectionFlags,
+    roleFlags = roleFlags,
+    selected = selected,
+    supported = supported,
+)
+
+private fun TextTrackInfo.toCandidate(): TrackCandidate = TrackCandidate(
+    groupIndex = textGroupIndex,
+    trackIndex = trackIndex,
+    label = label,
+    language = language,
+    selectionFlags = selectionFlags,
+    roleFlags = roleFlags,
+    selected = selected,
+    supported = supported,
+)
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -1174,13 +1380,20 @@ private fun buildSubtitleConfig(
     context: Context,
     url: String,
     language: String?,
+    label: String? = null,
     mimeType: String? = null,
     select: Boolean = false,
 ): ExoMediaItem.SubtitleConfiguration? {
     return try {
+        val normalizedLanguage = TrackSelectionDefaults.normalizeLanguage(language)
+            ?: TrackSelectionDefaults.languageFromLabel(label)
+        val resolvedLabel = label?.takeIf { it.isNotBlank() }
+            ?: TrackSelectionDefaults.languageDisplayName(normalizedLanguage ?: language)
         val builder = ExoMediaItem.SubtitleConfiguration.Builder(Uri.parse(url))
+            .setId(url)
             .setMimeType(mimeType?.takeIf { it.isNotBlank() } ?: resolveSubtitleMime(context, url))
-            .setLanguage(language?.takeIf { it.isNotBlank() } ?: "und")
+            .setLanguage(normalizedLanguage ?: language?.takeIf { it.isNotBlank() && !it.equals("und", true) } ?: "und")
+        if (resolvedLabel != null) builder.setLabel(resolvedLabel)
         if (select) builder.setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
         builder.build()
     } catch (_: Exception) {
@@ -1188,7 +1401,11 @@ private fun buildSubtitleConfig(
     }
 }
 
+/** Caches resolved subtitle MIME types so rebuilds/delay shifts don't re-query ContentResolver. */
+private val subtitleMimeCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
 private fun resolveSubtitleMime(context: Context, url: String): String {
+    subtitleMimeCache[url]?.let { return it }
     val uri = Uri.parse(url)
     val displayName = if (uri.scheme == "content") {
         queryDisplayName(context, uri)
@@ -1196,13 +1413,18 @@ private fun resolveSubtitleMime(context: Context, url: String): String {
         url.substringBefore('?').substringBefore('#')
     }
     val extension = displayName?.substringAfterLast('.', "")?.lowercase().orEmpty()
-    when (extension) {
-        "vtt" -> return "text/vtt"
-        "srt" -> return "application/x-subrip"
-        "ass", "ssa" -> return "text/x-ssa"
-        "ttml", "dfxp", "xml" -> return "application/ttml+xml"
-        "sub" -> return "text/x-microdvd"
-        "smi", "sami" -> return "text/x-sami"
+    val byExtension = when (extension) {
+        "vtt" -> "text/vtt"
+        "srt" -> "application/x-subrip"
+        "ass", "ssa" -> "text/x-ssa"
+        "ttml", "dfxp", "xml" -> "application/ttml+xml"
+        "sub" -> "text/x-microdvd"
+        "smi", "sami" -> "text/x-sami"
+        else -> null
+    }
+    if (byExtension != null) {
+        subtitleMimeCache[url] = byExtension
+        return byExtension
     }
     if (uri.scheme == "content") {
         val declared = try {
@@ -1215,9 +1437,11 @@ private fun resolveSubtitleMime(context: Context, url: String): String {
             (declared.startsWith("text/") || declared.contains("subrip") ||
                 declared.contains("ssa") || declared.contains("ttml"))
         ) {
+            subtitleMimeCache[url] = declared
             return declared
         }
     }
+    subtitleMimeCache[url] = "application/x-subrip"
     return "application/x-subrip"
 }
 

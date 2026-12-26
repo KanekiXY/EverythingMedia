@@ -65,6 +65,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +78,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -324,7 +330,7 @@ fun PlayerCenterControls(
 
 @Composable
 fun PlayerBottomControls(
-    positionMs: Long,
+    positionMs: () -> Long,
     durationMs: Long,
     isPlaying: Boolean,
     isSeries: Boolean,
@@ -356,30 +362,12 @@ fun PlayerBottomControls(
             .padding(top = 20.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            ThinSeekBar(
-                positionMs = positionMs,
-                durationMs = durationMs,
-                onScrub = onScrub,
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    FormatUtils.formatMillis(positionMs.coerceAtLeast(0L)),
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelSmall,
-                )
-                Text(
-                    if (durationMs > 0L) {
-                        "−${FormatUtils.formatMillis((durationMs - positionMs).coerceAtLeast(0L))} / " +
-                            FormatUtils.formatMillis(durationMs)
-                    } else {
-                        "--:--"
-                    },
-                    color = Color.White.copy(alpha = 0.7f),
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
-        }
+        // Isolated so the 4 Hz position ticker only recomposes the seek bar/times, not the deck.
+        PlayerSeekSection(
+            positionMs = positionMs,
+            durationMs = durationMs,
+            onScrub = onScrub,
+        )
         Spacer(Modifier.height(4.dp))
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
@@ -420,10 +408,22 @@ fun PlayerBottomControls(
                     OrientationMode.LANDSCAPE -> Icons.Filled.ScreenLockLandscape
                     OrientationMode.PORTRAIT -> Icons.Filled.ScreenLockPortrait
                 }
+                val label = when (orientationMode) {
+                    OrientationMode.AUTO -> "Auto Rotate"
+                    OrientationMode.LANDSCAPE -> "Landscape"
+                    OrientationMode.PORTRAIT -> "Portrait"
+                }
+                val description = when (orientationMode) {
+                    OrientationMode.AUTO -> "Auto rotate, orientation unlocked"
+                    OrientationMode.LANDSCAPE -> "Landscape, orientation locked"
+                    OrientationMode.PORTRAIT -> "Portrait, orientation locked"
+                }
                 DeckIcon(
                     icon = icon,
-                    label = if (locked) "Locked" else "Auto Rotate",
+                    label = label,
                     active = locked,
+                    contentDescription = description,
+                    stateDescription = if (locked) "Locked" else "Unlocked",
                     onClick = onToggleOrientationLock,
                 )
             }
@@ -453,12 +453,17 @@ fun PlayerBottomControls(
     }
 }
 
-/** Single-row deck icon: crisp icon plus one-line label, 54x52dp min touch target. */
+/**
+ * Single-row deck icon: crisp icon plus one-line label, 54x52dp min touch target. The merged
+ * clickable node exposes one explicit description and optional toggle state for TalkBack.
+ */
 @Composable
 private fun DeckIcon(
     icon: ImageVector,
     label: String,
     active: Boolean = false,
+    contentDescription: String = label,
+    stateDescription: String? = null,
     onClick: () -> Unit,
 ) {
     val tint = if (active) AccentVioletLight else Color.White
@@ -466,12 +471,17 @@ private fun DeckIcon(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
+            .semantics {
+                role = Role.Button
+                this.contentDescription = contentDescription
+                if (stateDescription != null) this.stateDescription = stateDescription
+            }
             .defaultMinSize(minWidth = 54.dp, minHeight = 52.dp)
             .padding(horizontal = 8.dp, vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
         Text(
             label,
             color = tint,
@@ -480,6 +490,40 @@ private fun DeckIcon(
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** Seek bar + elapsed/remaining labels; reads the high-frequency position callback locally. */
+@Composable
+private fun PlayerSeekSection(
+    positionMs: () -> Long,
+    durationMs: Long,
+    onScrub: (Long) -> Unit,
+) {
+    val currentPositionMs = positionMs().coerceAtLeast(0L)
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        ThinSeekBar(
+            positionMs = currentPositionMs,
+            durationMs = durationMs,
+            onScrub = onScrub,
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                FormatUtils.formatMillis(currentPositionMs),
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+            )
+            Text(
+                if (durationMs > 0L) {
+                    "−${FormatUtils.formatMillis((durationMs - currentPositionMs).coerceAtLeast(0L))} / " +
+                        FormatUtils.formatMillis(durationMs)
+                } else {
+                    "--:--"
+                },
+                color = Color.White.copy(alpha = 0.7f),
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
     }
 }
 
@@ -554,7 +598,8 @@ private fun ThinSeekBar(
 // -----------------------------------------------------------------------------------------------
 
 @Composable
-fun PlayerHudOverlay(hud: PlayerHud?, modifier: Modifier = Modifier) {
+fun PlayerHudOverlay(hudState: State<PlayerHud?>, modifier: Modifier = Modifier) {
+    val hud = hudState.value
     AnimatedVisibility(
         visible = hud != null,
         enter = fadeIn(animationSpec = tween(120)),

@@ -71,7 +71,7 @@ fun SubtitlePickerSheet(
     delayMs: Long = 0L,
     delayEnabled: Boolean = false,
     onDismiss: () -> Unit,
-    onAttach: (url: String, language: String?) -> Unit,
+    onAttach: (url: String, language: String?, label: String?) -> Unit,
     onSelectTextTrack: (TextTrackInfo) -> Unit = {},
     onDisableTextTracks: () -> Unit = {},
     onDelayChange: (Long) -> Unit = {},
@@ -96,7 +96,10 @@ fun SubtitlePickerSheet(
             } catch (_: SecurityException) {
                 // Some providers grant only a temporary read permission; that is still usable this session.
             }
-            onAttach(uri.toString(), null)
+            val label = uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.takeIf { it.isNotBlank() }
+            onAttach(uri.toString(), null, label)
         }
     }
 
@@ -252,7 +255,15 @@ fun SubtitlePickerSheet(
                                         try {
                                             val link = viewModel.resolveSubtitle(sub.fileId)
                                             if (link != null) {
-                                                onAttach(link, sub.language)
+                                                val label = buildString {
+                                                    append(
+                                                        TrackSelectionDefaults.languageDisplayName(sub.language)
+                                                            ?: sub.language.uppercase(Locale.ROOT),
+                                                    )
+                                                    if (sub.hearingImpaired) append(" \u00b7 HI")
+                                                    if (sub.forced) append(" \u00b7 Forced")
+                                                }
+                                                onAttach(link, sub.language, label)
                                             } else {
                                                 error = "Could not get subtitle link"
                                             }
@@ -285,10 +296,14 @@ fun SubtitlePickerSheet(
     }
 }
 
-private fun TextTrackInfo.displayName(): String =
-    label?.takeIf { it.isNotBlank() }
-        ?: language?.takeIf { it.isNotBlank() }?.let { Locale(it).displayLanguage }
+private fun TextTrackInfo.displayName(): String {
+    val lang = TrackSelectionDefaults.languageDisplayName(
+        TrackSelectionDefaults.resolveLanguage(language, label) ?: language,
+    )
+    return label?.takeIf { it.isNotBlank() }
+        ?: lang
         ?: "Track ${trackIndex + 1}"
+}
 
 private fun formatDelay(delayMs: Long): String =
     String.format(Locale.US, "%+.1f s", delayMs / 1000f)

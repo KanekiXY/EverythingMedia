@@ -173,10 +173,6 @@ fun DetailScreen(
             selectedSeason = episodeSeason ?: seasonKeys.firstOrNull()
         }
     }
-    val episodes = remember(m.videos, selectedSeason) {
-        selectedSeason?.let { EpisodeOrdering.episodesForSeason(m.videos, it) } ?: emptyList()
-    }
-
     Box(Modifier.fillMaxSize().background(Obsidian)) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 80.dp)) {
         item {
@@ -262,12 +258,18 @@ fun DetailScreen(
                     targetState = selectedSeason,
                     transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(220)) },
                     label = "seasonEpisodes",
-                ) { _ ->
+                ) { targetSeason ->
+                    // Render from the animation's target season so the outgoing season keeps its
+                    // own episode list while cross-fading instead of flashing the new list.
+                    val seasonEpisodes = remember(m.videos, targetSeason) {
+                        targetSeason?.let { EpisodeOrdering.episodesForSeason(m.videos, it) }
+                            ?: emptyList()
+                    }
                     LazyRow(
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(episodes, key = { it.id }, contentType = { "episode" }) { episode ->
+                        items(seasonEpisodes, key = { it.id }, contentType = { "episode" }) { episode ->
                             EpisodeCard(episode, selectedEpisode?.id == episode.id) {
                                 viewModel.selectEpisode(episode)
                             }
@@ -312,6 +314,7 @@ fun DetailScreen(
                     mediaId = m.id,
                     episodeId = episode?.id,
                     mediaType = m.type.name.lowercase(),
+                    genres = m.genres,
                     poster = m.poster,
                     providerId = stream.providerId,
                 )
@@ -392,6 +395,11 @@ private fun EpisodeCard(episode: Episode, selected: Boolean, onClick: () -> Unit
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.97f else 1f, label = "scale")
     val context = LocalContext.current
+    val thumbnailModel = remember(episode.thumbnail) {
+        episode.thumbnail?.takeIf { it.isNotBlank() }?.let { url ->
+            ImageRequest.Builder(context).data(url).size(Size(440, 248)).crossfade(200).build()
+        }
+    }
     Card(
         onClick = onClick,
         interactionSource = interactionSource,
@@ -401,13 +409,14 @@ private fun EpisodeCard(episode: Episode, selected: Boolean, onClick: () -> Unit
     ) {
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(SurfaceDark)) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context).data(episode.thumbnail).size(Size(440, 248)).crossfade(200).build(),
-                    contentDescription = episode.title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
-                if (episode.thumbnail.isNullOrBlank()) {
+                if (thumbnailModel != null) {
+                    AsyncImage(
+                        model = thumbnailModel,
+                        contentDescription = episode.title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
                     Text("No image", color = TextSecondary, modifier = Modifier.align(Alignment.Center))
                 }
             }

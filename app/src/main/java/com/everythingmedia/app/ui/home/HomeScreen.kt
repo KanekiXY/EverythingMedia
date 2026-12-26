@@ -285,6 +285,11 @@ private fun ContinueWatchingCard(item: WatchProgressEntity, onClick: () -> Unit)
     } else {
         0f
     }
+    val posterModel = remember(item.poster) {
+        item.poster?.takeIf { it.isNotBlank() }?.let { url ->
+            ImageRequest.Builder(context).data(url).size(Size(240, 360)).crossfade(200).build()
+        }
+    }
     Column(Modifier.width(120.dp)) {
         Card(
             onClick = onClick,
@@ -292,9 +297,9 @@ private fun ContinueWatchingCard(item: WatchProgressEntity, onClick: () -> Unit)
             colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         ) {
             Box(Modifier.aspectRatio(2f / 3f)) {
-                if (!item.poster.isNullOrBlank()) {
+                if (posterModel != null) {
                     AsyncImage(
-                        model = ImageRequest.Builder(context).data(item.poster).size(Size(240, 360)).crossfade(200).build(),
+                        model = posterModel,
                         contentDescription = item.name,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
@@ -381,6 +386,9 @@ fun PosterCard(media: MediaItem, onClick: () -> Unit) {
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.97f else 1f, label = "scale")
     val context = LocalContext.current
+    val posterModel = remember(media.poster) {
+        ImageRequest.Builder(context).data(media.poster).size(Size(240, 360)).crossfade(200).build()
+    }
     Column(Modifier.width(120.dp)) {
         Card(
             onClick = onClick,
@@ -391,7 +399,7 @@ fun PosterCard(media: MediaItem, onClick: () -> Unit) {
         ) {
             Box(Modifier.aspectRatio(2f / 3f)) {
                 AsyncImage(
-                    model = ImageRequest.Builder(context).data(media.poster).size(Size(240, 360)).crossfade(200).build(),
+                    model = posterModel,
                     contentDescription = media.name,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,

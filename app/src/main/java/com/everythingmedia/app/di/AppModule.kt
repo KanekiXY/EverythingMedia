@@ -38,6 +38,14 @@ object AppModule {
         return OkHttpClient.Builder()
             .cache(cache)
             .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+            // Metadata/stream/catalog fan-out hits the same addon host concurrently; raise the
+            // per-host cap above OkHttp's default of 5 so parallel providers are not serialized.
+            .dispatcher(
+                okhttp3.Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 16
+                }
+            )
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)

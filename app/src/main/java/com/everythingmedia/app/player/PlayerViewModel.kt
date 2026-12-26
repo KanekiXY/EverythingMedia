@@ -17,6 +17,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -35,6 +36,18 @@ data class RetainedPlayer(
     val player: ExoPlayer,
     val reused: Boolean,
 )
+
+/**
+ * Per-playback-session track override flags. Stored on the ViewModel so activity/configuration
+ * changes (which keep the same playback key) never re-apply automatic defaults over a choice the
+ * user made manually during playback.
+ */
+class TrackSelectionSession {
+    @Volatile var audioManual: Boolean = false
+    @Volatile var textManual: Boolean = false
+    @Volatile var audioFallbackApplied: Boolean = false
+    @Volatile var textFallbackApplied: Boolean = false
+}
 
 @HiltViewModel
 class PlayerViewModel @Inject constructor(
@@ -68,6 +81,7 @@ class PlayerViewModel @Inject constructor(
             return RetainedPlayer(existing, reused = true)
         }
         if (existing != null) {
+            retainedPlayerKey?.let { trackSessions.remove(it) }
             retainedPlayer = null
             retainedPlayerKey = null
             runCatching { existing.release() }
@@ -85,7 +99,26 @@ class PlayerViewModel @Inject constructor(
         val player = retainedPlayer
         retainedPlayer = null
         retainedPlayerKey = null
+        trackSessions.clear()
         if (player != null) runCatching { player.release() }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Automatic track defaults / manual override tracking (session-scoped per playback key)
+    // ---------------------------------------------------------------------------------------
+    private val trackSessions = ConcurrentHashMap<String, TrackSelectionSession>()
+
+    fun trackSession(playbackKey: String): TrackSelectionSession =
+        trackSessions.getOrPut(playbackKey) { TrackSelectionSession() }
+
+    /** Marks audio as explicitly chosen by the user so defaults no longer override it. */
+    fun markAudioTrackManual(playbackKey: String) {
+        trackSession(playbackKey).audioManual = true
+    }
+
+    /** Marks subtitles as explicitly chosen/disabled by the user so defaults no longer override them. */
+    fun markTextTrackManual(playbackKey: String) {
+        trackSession(playbackKey).textManual = true
     }
 
     override fun onCleared() {
@@ -183,7 +216,15 @@ class PlayerViewModel @Inject constructor(
                             }
                         }
                     }
-                    if (ordered.isEmpty()) emptyList() else result.await()
+                    if (ordered.isEmpty()) {
+                        emptyList()
+                    } else {
+                        // Return immediately once any provider yields episodes instead of waiting
+                        // for slower/failed providers to hit their timeout.
+                        val found = result.await()
+                        coroutineContext.cancelChildren()
+                        found
+                    }
                 }
             }.orEmpty()
             if (videos.isEmpty()) {

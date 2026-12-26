@@ -28,6 +28,7 @@ data class PlayerPayload(
     val mediaId: String? = null,
     val episodeId: String? = null,
     val mediaType: String? = null,
+    val genres: List<String> = emptyList(),
     val poster: String? = null,
     val providerId: String? = null,
     val episodeTitle: String? = null,
@@ -71,6 +72,7 @@ fun PlayerPayload.playbackKey(): String = buildString {
     append('|')
     subtitles.forEach { subtitle ->
         append(subtitle.url).append(',').append(subtitle.lang).append(',')
+            .append(subtitle.label.orEmpty()).append(',')
             .append(subtitle.mimeType.orEmpty()).append(';')
     }
 }

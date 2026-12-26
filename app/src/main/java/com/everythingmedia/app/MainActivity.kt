@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
                 val parsed = rawUrl.toHttpUrlOrNull() ?: return null
                 val title = uri.getQueryParameter("title")
                     ?.take(200)
-                    ?.replace(Regex("[\\p{Cntrl}]"), " ")
+                    ?.replace(CONTROL_CHARS_REGEX, " ")
                     ?.trim()
                     .orEmpty()
                 val payload = PlayerPayload(url = parsed.toString(), title = title)
@@ -154,7 +154,12 @@ class MainActivity : ComponentActivity() {
 
     private fun sanitizeType(raw: String): String? {
         val value = raw.trim().lowercase()
-        return value.takeIf { it.matches(Regex("[a-z0-9_-]{1,32}")) }
+        return value.takeIf { SAFE_TYPE_REGEX.matches(it) }
+    }
+
+    private companion object {
+        val CONTROL_CHARS_REGEX = Regex("[\\p{Cntrl}]")
+        val SAFE_TYPE_REGEX = Regex("[a-z0-9_-]{1,32}")
     }
 }
 
