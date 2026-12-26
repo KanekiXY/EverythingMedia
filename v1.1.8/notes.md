@@ -1,4 +1,15 @@
-# EverythingMedia v1.1.8 — Zero dropped providers, guaranteed
+# EverythingMedia v1.1.8 — Zero dropped providers + isolated search results
+
+## Search addon isolation fix (Torrentio vs SceneFTP)
+- Search merging now keys on the composite `canonicalId + contentType + addonId`, with
+  per-item provider provenance stamped before merge, so Torrentio results can never
+  overwrite or hide SceneFTP results that share the same title/id.
+- Catalog/search results from addons whose manifest declares catalog search are preserved
+  even when a stream addon also responds, returns empty, or returns overlapping data.
+- Provider snapshots are emitted in merge-lock order and the exact final aggregate is
+  published to `SearchUiState`; raw item counts are logged per `addonId`/`manifestUrl`.
+- Regression tests use fake Torrentio and SceneFTP responses for the same query and assert
+  both appear in the final emitted list and `SearchUiState` (91 unit tests pass).
 
 Builds on v1.1.7: the multi-provider stream pipeline can now *prove* no provider is ever
 dropped, merged, or shadowed — including duplicate configs of the same addon family
@@ -37,7 +48,7 @@ dropped, merged, or shadowed — including duplicate configs of the same addon f
    metadata (first-wins + shared deadline still bound cost).
 
 ## Verification
-- 88 unit tests pass, including 9 new provider-isolation tests: same-id instances partition
+- 91 unit tests pass, including 9 provider-isolation tests and 3 search-isolation tests: same-id instances partition
   without collision or drop, identical raw streams keep unique row keys, blank-id/same-name
   providers stay separate, collision-proof set signatures, per-addon diagnostics ordering,
   chip priority ordering and label disambiguation, and cross-provider duplicates never
