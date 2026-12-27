@@ -4,18 +4,22 @@ import com.everythingmedia.app.domain.model.Catalog
 import com.everythingmedia.app.domain.model.CatalogExtra
 import com.everythingmedia.app.domain.model.MediaType
 import com.everythingmedia.app.domain.model.StremioManifest
+import com.everythingmedia.app.domain.model.StremioMeta
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class AdultStremioProviderTest {
 
@@ -161,6 +165,33 @@ class AdultStremioProviderTest {
                     addonId = "org.example.tpb",
                 ),
                 mapOf("search" to "test"),
+            ),
+        )
+
+        // Adult path-base64 configure URLs preserve `+`, `/` and `=` in every endpoint path.
+        val configured = provider(
+            baseUrl = "https://ptube.ers.pw/abc+def/ghi==",
+            cachedManifestJson = manifestJson,
+        )
+        assertEquals(
+            "https://ptube.ers.pw/abc+def/ghi==/catalog/Porn/xxx_tag/search=test.json",
+            configured.buildCatalogUrl(
+                Catalog(
+                    id = "xxx_tag",
+                    name = "XXX Tag",
+                    type = "Porn",
+                    extra = listOf(CatalogExtra("search", isRequired = true)),
+                    addonId = "org.example.tpb",
+                ),
+                mapOf("search" to "test"),
+            ),
+        )
+        assertEquals(
+            "https://ptube.ers.pw/abc+def/ghi==/meta/Porn/jstrm:scene:1.json",
+            StremioUrlBuilder.metaUrl(
+                "https://ptube.ers.pw/abc+def/ghi==",
+                "Porn",
+                "jstrm:scene:1",
             ),
         )
     }
@@ -347,6 +378,190 @@ class AdultStremioProviderTest {
         assertFalse(provider.supportsResource("meta", "movie"))
         assertTrue(provider.supportsId("Porn", "jstrm:scene:1", "meta"))
         assertFalse(provider.supportsId("Porn", "tt12345", "meta"))
+    }
+
+    @Test
+    fun query_config_manifest_url_keeps_query_after_json_on_every_endpoint() = runBlocking {
+        // Stremio protocol: a query string on the manifest link stays after `.json` on every
+        // resource request. v1.1.8 stripped it from provider endpoints, breaking query-config
+        // adult addons (e.g. AIOStreams `manifest.json?v=phone` style installs).
+        assertEquals(
+            "https://addon.example/cfg/catalog/movie/top.json?token=abc",
+            StremioUrlBuilder.catalogUrl(
+                baseUrl = "https://addon.example/cfg?token=abc",
+                type = "movie",
+                catalogId = "top",
+            ),
+        )
+        assertEquals(
+            "https://addon.example/cfg/meta/Porn/jstrm:scene:1.json?token=abc",
+            StremioUrlBuilder.metaUrl(
+                "https://addon.example/cfg?token=abc",
+                "Porn",
+                "jstrm:scene:1",
+            ),
+        )
+        assertEquals(
+            "https://addon.example/cfg/stream/movie/porndb:1.json?token=abc",
+            StremioUrlBuilder.streamUrl("https://addon.example/cfg?token=abc", "movie", "porndb:1"),
+        )
+        assertEquals(
+            "https://addon.example/cfg/subtitles/Porn/jstrm:scene:1.json?token=abc",
+            StremioUrlBuilder.subtitlesUrl(
+                "https://addon.example/cfg?token=abc",
+                "Porn",
+                "jstrm:scene:1",
+            ),
+        )
+
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"meta":{"id":"porndb:1","type":"movie","name":"Scene"}}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"streams":[{"url":"https://cdn.example/v.mp4"}]}"""))
+        server.start()
+        val client = HttpClient(OkHttp)
+        try {
+            val provider = StremioSourceProvider(
+                id = "https://addon.example/cfg?token=abc",
+                name = "Query Config Adult",
+                manifestUrl = server.url("/cfg/manifest.json?token=abc").toString(),
+                baseUrlStored = server.url("/cfg?token=abc").toString(),
+                isAdult = true,
+                client = client,
+                json = json,
+                cachedManifestJson = manifestJson,
+            )
+
+            assertNotNull(provider.getMeta("movie", "porndb:1"))
+            assertEquals(1, provider.getStreams("movie", "porndb:1").size)
+            val metaRequest = server.takeRequest()
+            assertEquals("/cfg/meta/movie/porndb:1.json?token=abc", metaRequest.path)
+            val streamRequest = server.takeRequest()
+            assertEquals("/cfg/stream/movie/porndb:1.json?token=abc", streamRequest.path)
+        } finally {
+            client.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun empty_meta_stub_from_unrelated_adult_addon_is_not_a_valid_meta() {
+        // OnlyPorn answers `{"meta":{}}` for PornTube's `porndb:` ids. That stub must not be
+        // accepted as metadata, otherwise it races ahead of the real catalog provider and the
+        // detail screen shows the raw id with no title/poster/description.
+        assertNull(
+            StremioMediaMapper.toMediaMeta(
+                meta = StremioMeta(),
+                requestedType = "movie",
+                requestedId = "porndb:11969701",
+            ),
+        )
+        assertNull(
+            StremioMediaMapper.toMediaMeta(
+                meta = StremioMeta(behaviorHints = com.everythingmedia.app.domain.model.StremioBehaviorHints()),
+                requestedType = "movie",
+                requestedId = "porndb:11969701",
+            ),
+        )
+        val real = StremioMediaMapper.toMediaMeta(
+            meta = StremioMeta(id = "porndb:11969701", type = "movie", name = "Real Title"),
+            requestedType = "movie",
+            requestedId = "porndb:11969701",
+        )
+        assertNotNull(real)
+        assertEquals("Real Title", real?.name)
+    }
+
+    @Test
+    fun provider_returns_null_for_empty_meta_stub_http_200() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"meta":{}}"""))
+        server.start()
+        val client = HttpClient(OkHttp)
+        try {
+            val provider = StremioSourceProvider(
+                id = "onlyporn",
+                name = "OnlyPorn",
+                manifestUrl = server.url("/manifest.json").toString(),
+                baseUrlStored = server.url("/").toString().trimEnd('/'),
+                isAdult = true,
+                client = client,
+                json = json,
+                cachedManifestJson = manifestJson,
+            )
+            assertNull(provider.getMeta("movie", "porndb:11969701"))
+            assertEquals("/meta/movie/porndb:11969701.json", server.takeRequest().path)
+        } finally {
+            client.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun one_hung_adult_catalog_does_not_discard_fast_catalog_results() = runBlocking {
+        val multiCatalogManifest = """
+            {
+              "id": "org.example.multicat",
+              "version": "1.0.0",
+              "name": "Adult Multi Catalog",
+              "resources": ["catalog", "meta", "stream"],
+              "types": ["Porn"],
+              "behaviorHints": { "adult": true },
+              "catalogs": [
+                {
+                  "type": "Porn",
+                  "id": "fast",
+                  "name": "Fast",
+                  "extra": [{ "name": "search", "isRequired": true }]
+                },
+                {
+                  "type": "Porn",
+                  "id": "slow",
+                  "name": "Slow",
+                  "extra": [{ "name": "search", "isRequired": true }]
+                }
+              ]
+            }
+        """.trimIndent()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return if (path.contains("/slow/")) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"metas":[{"id":"slow:1","type":"Porn","name":"Slow"}]}""")
+                        .setBodyDelay(2, TimeUnit.SECONDS)
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"metas":[{"id":"fast:1","type":"Porn","name":"Fast"}]}""")
+                }
+            }
+        }
+        server.start()
+        val client = HttpClient(OkHttp)
+        try {
+            val provider = StremioSourceProvider(
+                id = "adult-multi",
+                name = "Adult Multi Catalog",
+                manifestUrl = server.url("/addon/manifest.json").toString(),
+                baseUrlStored = server.url("/addon").toString(),
+                isAdult = true,
+                client = client,
+                json = json,
+                cachedManifestJson = multiCatalogManifest,
+                searchCatalogTimeoutMs = 150L,
+            )
+            val started = System.nanoTime()
+            val results = provider.search("test", null)
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+            assertEquals(listOf("fast:1"), results.map { it.id })
+            assertTrue("search took ${elapsedMs}ms", elapsedMs < 1_500L)
+        } finally {
+            client.close()
+            server.shutdown()
+        }
     }
 
     private fun provider(baseUrl: String, cachedManifestJson: String): StremioSourceProvider {

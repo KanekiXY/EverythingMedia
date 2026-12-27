@@ -318,6 +318,35 @@ class AddonInstallerTest {
     }
 
     @Test
+    fun trailing_slash_manifest_and_query_config_urls_normalize_to_working_endpoints() {
+        // Regression: v1.1.8 turned `/manifest.json/` into `/manifest.json/manifest.json`.
+        assertEquals(
+            "https://example.com/manifest.json" to "https://example.com",
+            AddonUrls.normalize("https://example.com/manifest.json/"),
+        )
+        assertEquals(
+            "https://example.com/addon/manifest.json" to "https://example.com/addon",
+            AddonUrls.normalize("https://example.com/addon/manifest.json/"),
+        )
+        // Query configs keep the query after `/manifest.json` and on the distinct addon id,
+        // including when the manifest URL also has a trailing slash.
+        assertEquals(
+            "https://example.com/addon/manifest.json?debridoptions=rd" to
+                "https://example.com/addon?debridoptions=rd",
+            AddonUrls.normalize("https://example.com/addon/manifest.json/?debridoptions=rd"),
+        )
+        assertEquals(
+            "https://example.com/manifest.json?token=abc" to "https://example.com?token=abc",
+            AddonUrls.normalize("https://example.com/manifest.json?token=abc"),
+        )
+        // Adult path-base64 configs containing `+`, `/` and `=` stay byte-for-byte intact.
+        val adult = "https://ptube.ers.pw/abc+def/ghi==/manifest.json"
+        val normalized = AddonUrls.normalize(adult)
+        assertEquals(adult, normalized.first)
+        assertEquals("https://ptube.ers.pw/abc+def/ghi==", normalized.second)
+    }
+
+    @Test
     fun curated_adult_presets_have_complete_metadata_and_valid_urls() {
         assertTrue(AddonPresets.adult.isNotEmpty())
         AddonPresets.adult.forEach { preset ->

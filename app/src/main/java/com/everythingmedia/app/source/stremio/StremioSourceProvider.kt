@@ -12,6 +12,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import timber.log.Timber
 import java.io.IOException
@@ -28,6 +29,8 @@ class StremioSourceProvider(
     private val client: HttpClient,
     private val json: Json,
     private val cachedManifestJson: String = "",
+    /** Per-catalog bound inside search, kept below the outer per-provider search timeout. */
+    private val searchCatalogTimeoutMs: Long = SEARCH_CATALOG_TIMEOUT_MS,
 ) : SourceProvider {
 
     /** Transport URL attached to returned streams for provenance/diagnostics. */
@@ -107,19 +110,19 @@ class StremioSourceProvider(
     }
 
     private fun baseUrl(): String {
-        val stored = if (baseUrlStored.isNotBlank()) {
-            baseUrlStored.trimEnd('/')
-        } else {
-            val stripped = manifestUrl.trimEnd('/')
-                .removeSuffix("/manifest.json")
-                .removeSuffix("manifest.json")
-                .trimEnd('/')
-            stripped.ifBlank { manifestUrl.substringBefore("/manifest.json").trimEnd('/') }
+        if (baseUrlStored.isNotBlank()) return baseUrlStored.trimEnd('/')
+        val withoutFragment = manifestUrl.substringBefore('#')
+        val queryIndex = withoutFragment.indexOf('?')
+        val manifestPath = if (queryIndex >= 0) withoutFragment.substring(0, queryIndex) else withoutFragment
+        val query = if (queryIndex >= 0) withoutFragment.substring(queryIndex) else ""
+        val stripped = manifestPath.trimEnd('/')
+            .removeSuffix("/manifest.json")
+            .removeSuffix("manifest.json")
+            .trimEnd('/')
+        val basePath = stripped.ifBlank {
+            manifestPath.substringBefore("/manifest.json").trimEnd('/')
         }
-        // Config queries (e.g. `?debridoptions=...`) belong to the manifest fetch only; the
-        // stream/catalog/meta/subtitles endpoints always use the clean root so the query can
-        // never land mid-path or collide between two configs of the same addon.
-        return stored.substringBefore('?').substringBefore('#').trimEnd('/')
+        return (basePath + query).trimEnd('/')
     }
 
     override suspend fun supportsResource(name: String, type: String?): Boolean {
@@ -453,23 +456,35 @@ class StremioSourceProvider(
             return emptyList()
         }
         // Search every matching catalog concurrently instead of waiting for each request in turn.
+        // Each catalog is bounded individually: one slow/hung catalog must not cancel the outer
+        // provider search and discard results already returned by the other adult catalogs.
         val results = coroutineScope {
             prepared.map { (catalog, extras) ->
                 async {
+                    val url = buildCatalogUrl(catalog, extras)
                     Timber.d(
                         "Search request addon=%s id=%s catalog=%s type=%s query=\"%s\" extraKeys=%s url=%s",
                         name, this@StremioSourceProvider.id, catalog.id, catalog.type, query,
-                        extras.keys, buildCatalogUrl(catalog, extras),
+                        extras.keys, url,
                     )
                     try {
-                        getCatalogItems(catalog, extras)
+                        withTimeoutOrNull(searchCatalogTimeoutMs) {
+                            getCatalogItems(catalog, extras)
+                        } ?: run {
+                            Timber.w(
+                                "Search catalog timeout addon=%s id=%s catalog=%s type=%s query=\"%s\" timeoutMs=%d url=%s",
+                                this@StremioSourceProvider.name, this@StremioSourceProvider.id,
+                                catalog.id, catalog.type, query, searchCatalogTimeoutMs, url,
+                            )
+                            emptyList()
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         Timber.w(
                             e,
                             "Search catalog failed addon=%s id=%s catalog=%s type=%s query=\"%s\" url=%s reason=%s",
-                            this@StremioSourceProvider.name, this@StremioSourceProvider.id, catalog.id, catalog.type, query, buildCatalogUrl(catalog, extras), e.message,
+                            this@StremioSourceProvider.name, this@StremioSourceProvider.id, catalog.id, catalog.type, query, url, e.message,
                         )
                         emptyList()
                     }
@@ -656,6 +671,7 @@ class StremioSourceProvider(
 
     companion object {
         private const val USER_AGENT = "EverythingMedia/1.0 (Android)"
+        private const val SEARCH_CATALOG_TIMEOUT_MS = 4_000L
         private val SIZE_REGEX = Regex(
             "(\\d+(?:[.,]\\d+)?)\\s*(TB|TIB|GB|GIB|MB|MIB|KB|KIB)",
             RegexOption.IGNORE_CASE,

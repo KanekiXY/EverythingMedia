@@ -76,6 +76,28 @@ internal object StremioMediaMapper {
         requestedType: String = "",
         requestedId: String = "",
     ): MediaMeta? {
+        // Some adult addons answer HTTP 200 with `{"meta":{}}` for ids they do not own.
+        // Treat an entirely empty meta payload as no metadata; synthesizing a title from the
+        // requested id would otherwise let that stub win the concurrent meta lookup and hide
+        // the real catalog provider's title/poster/description.
+        val hasPayload = !meta.id.isNullOrBlank() ||
+            !meta.name.isNullOrBlank() ||
+            !meta.type.isNullOrBlank() ||
+            !meta.poster.isNullOrBlank() ||
+            !meta.background.isNullOrBlank() ||
+            !meta.logo.isNullOrBlank() ||
+            !meta.description.isNullOrBlank() ||
+            !meta.year.isNullOrBlank() ||
+            !meta.releaseInfo.isNullOrBlank() ||
+            !meta.released.isNullOrBlank() ||
+            !meta.runtime.isNullOrBlank() ||
+            !meta.imdbRating.isNullOrBlank() ||
+            !meta.genres.isNullOrEmpty() ||
+            !meta.videos.isNullOrEmpty() ||
+            !meta.cast.isNullOrEmpty() ||
+            !meta.director.isNullOrEmpty() ||
+            meta.behaviorHints?.adult == true
+        if (!hasPayload) return null
         val metaId = meta.id?.takeIf { it.isNotBlank() }
             ?: requestedId.takeIf { it.isNotBlank() }
             ?: return null

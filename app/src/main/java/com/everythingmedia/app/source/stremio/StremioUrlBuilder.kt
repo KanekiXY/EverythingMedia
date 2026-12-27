@@ -24,7 +24,6 @@ object StremioUrlBuilder {
         catalogId: String,
         extras: Map<String, String> = emptyMap(),
     ): String {
-        val base = baseUrl.trimEnd('/')
         val extraPath = if (extras.isEmpty()) {
             ""
         } else {
@@ -32,17 +31,35 @@ object StremioUrlBuilder {
                 "${encodePathSegment(key)}=${encodePathSegment(value)}"
             }
         }
-        return "$base/catalog/${encodePathSegment(type)}/${encodePathSegment(catalogId)}$extraPath.json"
+        return endpointUrl(
+            baseUrl,
+            "/catalog/${encodePathSegment(type)}/${encodePathSegment(catalogId)}$extraPath.json",
+        )
     }
 
     fun metaUrl(baseUrl: String, type: String, id: String): String =
-        "${baseUrl.trimEnd('/')}/meta/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        endpointUrl(baseUrl, "/meta/${encodePathSegment(type)}/${encodePathSegment(id)}.json")
 
     fun streamUrl(baseUrl: String, type: String, id: String): String =
-        "${baseUrl.trimEnd('/')}/stream/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        endpointUrl(baseUrl, "/stream/${encodePathSegment(type)}/${encodePathSegment(id)}.json")
 
     fun subtitlesUrl(baseUrl: String, type: String, id: String): String =
-        "${baseUrl.trimEnd('/')}/subtitles/${encodePathSegment(type)}/${encodePathSegment(id)}.json"
+        endpointUrl(baseUrl, "/subtitles/${encodePathSegment(type)}/${encodePathSegment(id)}.json")
+
+    /**
+     * Stremio protocol: a query string supplied on the manifest link is preserved and appended
+     * after `.json` on every resource request, while fragments are never sent. Splitting the
+     * base here keeps query-config addons working instead of turning the query into part of
+     * the resource path or dropping it.
+     */
+    private fun endpointUrl(baseUrl: String, path: String): String {
+        val withoutFragment = baseUrl.substringBefore('#')
+        val queryIndex = withoutFragment.indexOf('?')
+        val rawPath = if (queryIndex >= 0) withoutFragment.substring(0, queryIndex) else withoutFragment
+        val query = if (queryIndex >= 0) withoutFragment.substring(queryIndex) else ""
+        val root = rawPath.trimEnd('/')
+        return "$root$path$query"
+    }
 
     fun encodePathSegment(value: String): String =
         URLEncoder.encode(value, Charsets.UTF_8.name())

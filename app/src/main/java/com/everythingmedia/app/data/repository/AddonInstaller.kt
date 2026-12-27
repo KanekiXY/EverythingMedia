@@ -40,20 +40,37 @@ object AddonUrls {
         // `?debridoptions=...`) keep their query on both the manifest URL and the derived base,
         // so two configs of the same addon stay distinct installs instead of silently merging
         // into one row (or producing a malformed URL).
-        val manifestSegment = "/manifest.json"
+        // Trim trailing slashes from the *path* only; `/manifest.json/` is the same manifest
+        // URL as `/manifest.json` (and v1.1.7 normalized both to the same base).
+        val normalizedPath = parsed.encodedPath.trimEnd('/')
+        val manifestSuffix = "manifest.json"
         val basePath = when {
-            parsed.encodedPath.equals("manifest.json", ignoreCase = true) -> ""
-            parsed.encodedPath.endsWith(manifestSegment, ignoreCase = true) ->
-                parsed.encodedPath.substring(0, parsed.encodedPath.length - manifestSegment.length)
-            else -> parsed.encodedPath
+            normalizedPath.equals("manifest.json", ignoreCase = true) -> ""
+            normalizedPath.equals("/$manifestSuffix", ignoreCase = true) -> ""
+            normalizedPath.endsWith("/$manifestSuffix", ignoreCase = true) ->
+                normalizedPath.substring(0, normalizedPath.length - "/$manifestSuffix".length)
+            normalizedPath.endsWith(manifestSuffix, ignoreCase = true) ->
+                normalizedPath.substring(0, normalizedPath.length - manifestSuffix.length)
+            else -> normalizedPath
         }.trimEnd('/')
-        val canonicalBase = parsed.newBuilder()
+        val canonicalBaseUrl = parsed.newBuilder()
             .encodedPath(basePath.ifBlank { "/" })
+            .fragment(null)
             .build()
             .toString()
-            .trimEnd('/')
+        val canonicalBase = if (basePath.isBlank()) {
+            val queryIndex = canonicalBaseUrl.indexOf('?')
+            if (queryIndex >= 0) {
+                canonicalBaseUrl.substring(0, queryIndex).trimEnd('/') + canonicalBaseUrl.substring(queryIndex)
+            } else {
+                canonicalBaseUrl.trimEnd('/')
+            }
+        } else {
+            canonicalBaseUrl.trimEnd('/')
+        }
         val canonicalManifest = parsed.newBuilder()
             .encodedPath(if (basePath.isBlank()) "/manifest.json" else "$basePath/manifest.json")
+            .fragment(null)
             .build()
             .toString()
         return canonicalManifest to canonicalBase
